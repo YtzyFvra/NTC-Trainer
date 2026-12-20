@@ -127,10 +127,39 @@ def _texture_group_from_manifest(group: dict, mod_dir: Path) -> TextureGroup:
 
 
 
+
+_ROLE_EMBEDDED_SEMANTICS = {
+    "BaseColor": (("Albedo", 0, 3),),
+    "Normal": (("Normal", 0, 3),),
+    "ORM": (("Metalness", 2, 1), ("Occlusion", 0, 1), ("Roughness", 1, 1)),
+    "Roughness": (("Roughness", 0, 1),),
+    "Metallic": (("Metalness", 0, 1),),
+    "AO": (("Occlusion", 0, 1),),
+    "Emissive": (("Emissive", 0, 3),),
+    "Gloss": (("Glossiness", 0, 1),),
+}
+
+
+def _preview_texture_name(stem: str, role: str) -> str:
+    """Match the texture name stored in the compressed file.
+
+    The compressor appends semantic bindings to the texture name, for example
+    base|ntcsem:Albedo:0:3. The Vulkan preview host compares those stored names
+    with the reference manifest names exactly.
+    """
+    semantics = _ROLE_EMBEDDED_SEMANTICS.get(role)
+    if not semantics:
+        return stem
+    parts = ",".join(f"{name}:{first}:{count}" for name, first, count in semantics)
+    return f"{stem}|ntcsem:{parts}"
+
+
 def prepare_vulkan_material_dir(*, group: dict, mod_dir: Path, work_dir: Path) -> Path:
     """Materialize reference textures into a folder+manifest the Vulkan host can load.
 
-    Returns the material folder path (contains Manifest.json and sibling image files).
+    Returns the Manifest.json path. The Vulkan host must load that file, not the
+    folder: loading a folder rewrites texture names by stripping a common prefix,
+    which then no longer matches the names stored in the compressed file.
     """
     import shutil
 
@@ -154,7 +183,7 @@ def prepare_vulkan_material_dir(*, group: dict, mod_dir: Path, work_dir: Path) -
         shutil.copy2(src, dst)
         entry: dict = {
             "fileName": simple,
-            "name": Path(t.relative).stem,
+            "name": _preview_texture_name(Path(t.relative).stem, t.role),
             "isSRGB": t.color_space == "srgb",
             "bcFormat": "BC7",
         }
@@ -182,7 +211,7 @@ def prepare_vulkan_material_dir(*, group: dict, mod_dir: Path, work_dir: Path) -
     (work_dir / "preview_settings_note.json").write_text(
         json.dumps(used, indent=2), encoding="utf-8"
     )
-    return mat_dir
+    return man_path
 
 
 def run_preview(argv: list[str] | None = None) -> int:
