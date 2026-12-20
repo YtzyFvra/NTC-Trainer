@@ -121,15 +121,18 @@ Invalid or unreasonably large values fail with a clear error before compression 
 
 ## Material preview (Vulkan)
 
-The material preview window is an **external Vulkan/ImGui presenter** (not a Tkinter window). NTC-Trainer prepares reference textures and launches the host with `--vk` so the three panes (Reference / MLP / Residual) and the Settings panel are presented through Vulkan.
+The material preview window is built in this repository under `preview_vk/`. `python -m ntc_trainer preview` launches `preview_vk/bin/ntc-trainer-preview-vk.exe`, a Win32 + Vulkan presenter. It does not open a Tkinter window, and it does not need a separate preview program.
+
+The window has three panes: reference, MLP decompressed output, and residual. The Settings panel shows Current Loss, Min Loss, step, and training state, and it lets you change `kPixelsPerBatch` and the other compression fields. **Apply / Recompress** runs external `ntc-cli` with the panel values, including `--kPixelsPerBatch`.
+
+When the package does not store a training loss history, Current Loss is the reconstruction MSE between the reference texture and the decompressed MLP result. Viewing an already compressed material leaves Training OFF.
 
 ```bat
 set NTC_CLI=C:\path\to\ntc-cli.exe
-set NTC_PREVIEW_VK=C:\path\to\ntc-preview-vk.exe
-python -m ntc_trainer preview --package OUT_DIR --mod-dir MOD_DIR
+python -m ntc_trainer preview --package OUT_DIR --mod-dir MOD_DIR --ntc-cli %NTC_CLI%
 ```
 
-Optional: `--group`, `--screenshot PATH`, `--auto-close-ms N`, `--preview-vk PATH`.
+Optional: `--group`, `--texture`, `--screenshot PATH`, `--auto-close-ms N`. `--preview-vk PATH` or `NTC_PREVIEW_VK` can override the bundled presenter; leave them unset to use the one in this repository.
 
 Or pack and then preview:
 
@@ -137,7 +140,7 @@ Or pack and then preview:
 python -m ntc_trainer --mod-dir MOD_DIR --out-dir OUT_DIR --preview
 ```
 
-The window title identifies **NTC-Trainer — Material Preview**. In the Settings panel, `kPixelsPerBatch`, training steps, and learning rates apply to a **new Vulkan compression** started from that panel. CLI flags such as `--k-pixels-per-batch` still control one-click `ntc-cli` packaging. This repository does not vendor NVIDIA SDK source or binaries.
+To rebuild the presenter on Windows, install Visual Studio with the C++ toolset and run `preview_vk\build.bat`. The script uses the Khronos Vulkan headers in `preview_vk/third_party` and the system `vulkan-1.dll`. CLI flags such as `--k-pixels-per-batch` still control one-click `ntc-cli` packaging. This repository does not vendor NVIDIA SDK source or binaries.
 
 ## Tests (no GPU required for most)
 

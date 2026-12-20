@@ -449,7 +449,8 @@ class PreviewApp {
 
     std::string log_path = session.work_dir.empty() ? "preview_compress.log" : (session.work_dir + "\\preview_compress.log");
     std::string full = cmd.str() + " > \"" + log_path + "\" 2>&1";
-    int rc = std::system(("cmd /c " + full).c_str());
+    // cmd /s /c strips only the outer quotes, so a quoted executable path stays intact.
+    int rc = std::system(("cmd /d /s /c \"" + full + "\"").c_str());
 
     std::string log = read_file(log_path);
     // decompress
@@ -461,7 +462,8 @@ class PreviewApp {
          << " --decompress --saveImages=\"" << dec_dir << "\""
          << " --bcFormat=none --imageFormat=bmp --vk";
     std::string dlog = session.work_dir + "\\preview_decompress.log";
-    std::system(("cmd /c \"" + dcmd.str() + " > \"" + dlog + "\" 2>&1\"").c_str());
+    std::string dfull = dcmd.str() + " > \"" + dlog + "\" 2>&1";
+    std::system(("cmd /d /s /c \"" + dfull + "\"").c_str());
 
     // reload mlp from same filename stem as before
     try {
@@ -542,15 +544,14 @@ class PreviewApp {
       last_step = step;
       if (psnr > best) { best = psnr; best_step = step; }
     }
-    if (last >= 0.0) {
-      // loss = 10^(-psnr/10)
-      session.current_loss = std::pow(10.0, -last / 10.0);
+    // Keep Current/Min Loss as reconstruction MSE. A log line of
+    // "intermediate PSNR: inf" would otherwise become loss 0.
+    if (last_step > 0) {
       session.step = last_step;
-      if (best >= 0.0) {
-        session.min_loss = std::pow(10.0, -best / 10.0);
-        session.min_loss_step = best_step;
-      }
     }
+    (void)best;
+    (void)best_step;
+    (void)last;
   }
 
   uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags flags) {

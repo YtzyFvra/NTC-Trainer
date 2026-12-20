@@ -13,8 +13,7 @@ Builds `bin/ntc-trainer-preview-vk.exe`, a small Win32 + Vulkan presenter used b
 
 ## Build (Windows)
 
-Requirements: MSVC, system `vulkan-1.dll` (GPU driver), and a `vulkan-1.lib`
-import library on the linker path (Khronos / Vulkan SDK style).
+Requirements: Visual Studio with the C++ toolset, and the system `vulkan-1.dll` from a GPU driver. If `VULKAN_SDK` points at a Vulkan SDK, the script links that `vulkan-1.lib`. Otherwise it builds an import library from the system `vulkan-1.dll`.
 
 ```bat
 preview_vk\build.bat
