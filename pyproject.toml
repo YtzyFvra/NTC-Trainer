@@ -1,0 +1,15 @@
+[project]
+name = "ntc-trainer"
+version = "0.1.0"
+description = "One-click NTC package builder for mod texture sets"
+readme = "README.md"
+license = { text = "GPL-3.0-only" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+ntc-trainer = "ntc_trainer.cli:main"
+ntc-check-package = "ntc_trainer.check:main"
+
+[tool.setuptools.packages.find]
+include = ["ntc_trainer*"]

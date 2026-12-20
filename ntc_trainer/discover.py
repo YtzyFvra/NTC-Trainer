@@ -1,0 +1,175 @@
+"""Discover and group material textures under a mod directory."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+IMAGE_EXTS = {".png", ".tga", ".jpg", ".jpeg", ".exr", ".bmp"}
+
+ROLE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("BaseColor", re.compile(r"(?:^|[_\-\s])(basecolor|albedo|diffuse|color|bc)(\d*)$", re.I)),
+    ("Normal", re.compile(r"(?:^|[_\-\s])(normal|nrm|nor)(\d*)$", re.I)),
+    ("ORM", re.compile(r"(?:^|[_\-\s])(orm|arm|rma)(\d*)$", re.I)),
+    ("Roughness", re.compile(r"(?:^|[_\-\s])(roughness|rough)(\d*)$", re.I)),
+    ("Metallic", re.compile(r"(?:^|[_\-\s])(metallic|metalness|metal)(\d*)$", re.I)),
+    ("AO", re.compile(r"(?:^|[_\-\s])(ao|ambientocclusion|occlusion)(\d*)$", re.I)),
+    ("Emissive", re.compile(r"(?:^|[_\-\s])(emissive|emission|emit)(\d*)$", re.I)),
+    ("Opacity", re.compile(r"(?:^|[_\-\s])(opacity|alpha|mask)(\d*)$", re.I)),
+]
+
+ROLE_COLOR_SPACE = {
+    "BaseColor": "srgb",
+    "Normal": "linear",
+    "ORM": "linear",
+    "Roughness": "linear",
+    "Metallic": "linear",
+    "AO": "linear",
+    "Emissive": "srgb",
+    "Opacity": "linear",
+}
+
+ROLE_SEMANTICS = {
+    "BaseColor": {"Albedo": "RGB"},
+    "Normal": {"Normal": "RGB"},
+    "Roughness": {"Roughness": "R"},
+    "Metallic": {"Metalness": "R"},
+    "AO": {"Occlusion": "R"},
+    "Emissive": {"Emissive": "RGB"},
+    "Opacity": {"AlphaMask": "R"},
+}
+
+
+@dataclass
+class TextureRef:
+    path: Path
+    relative: str
+    role: str
+    color_space: str
+    sha256: str
+    group_key: str
+
+
+@dataclass
+class TextureGroup:
+    name: str
+    textures: list[TextureRef] = field(default_factory=list)
+
+    def by_role(self, role: str) -> TextureRef | None:
+        for t in self.textures:
+            if t.role == role:
+                return t
+        return None
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _role_and_prefix(stem: str) -> tuple[str, str]:
+    for role, pat in ROLE_PATTERNS:
+        m = pat.search(stem)
+        if m:
+            prefix = stem[: m.start(1)].rstrip("_- ")
+            if not prefix:
+                prefix = stem
+            return role, prefix
+    return "Unknown", stem
+
+
+def iter_images(root: Path) -> Iterable[Path]:
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+            yield p
+
+
+def discover_groups(mod_dir: Path) -> list[TextureGroup]:
+    """Walk mod_dir, classify textures by suffix, group by relative parent + name prefix."""
+    mod_dir = mod_dir.resolve()
+    buckets: dict[str, TextureGroup] = {}
+    for path in iter_images(mod_dir):
+        rel = path.relative_to(mod_dir).as_posix()
+        role, prefix = _role_and_prefix(path.stem)
+        parent = path.parent.relative_to(mod_dir).as_posix()
+        if parent == ".":
+            group_key = prefix
+        else:
+            parent_name = Path(parent).name
+            group_key = prefix if parent_name.lower() == prefix.lower() else f"{parent}/{prefix}"
+        group_name = group_key.replace("/", "_")
+        ref = TextureRef(
+            path=path,
+            relative=rel,
+            role=role,
+            color_space=ROLE_COLOR_SPACE.get(role, "linear"),
+            sha256=sha256_file(path),
+            group_key=group_key,
+        )
+        if group_name not in buckets:
+            buckets[group_name] = TextureGroup(name=group_name)
+        buckets[group_name].textures.append(ref)
+    return [buckets[k] for k in sorted(buckets)]
+
+
+def write_ntc_cli_manifest(group: TextureGroup, out_path: Path) -> Path:
+    """Write an ntc-cli JSON image manifest for one material group.
+
+    fileName paths are relative to the manifest file location (NTC Manifest.md).
+    """
+    preferred = [
+        "BaseColor",
+        "Normal",
+        "ORM",
+        "Roughness",
+        "Metallic",
+        "AO",
+        "Emissive",
+        "Opacity",
+        "Unknown",
+    ]
+    ordered = sorted(
+        group.textures,
+        key=lambda t: (preferred.index(t.role) if t.role in preferred else 99, t.relative),
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    man_dir = out_path.parent.resolve()
+    textures_json = []
+    for t in ordered:
+        try:
+            rel_name = Path(os.path.relpath(t.path.resolve(), man_dir)).as_posix()
+        except ValueError:
+            rel_name = str(t.path.resolve())
+        entry: dict = {
+            "fileName": rel_name,
+            "name": t.role,
+            "isSRGB": t.color_space == "srgb",
+            "bcFormat": "BC7",
+        }
+        if t.role == "BaseColor":
+            entry["channelSwizzle"] = "RGBA"
+            entry["semantics"] = {"Albedo": "RGB"}
+        elif t.role == "Normal":
+            entry["channelSwizzle"] = "RGB"
+            entry["semantics"] = {"Normal": "RGB"}
+        elif t.role == "ORM":
+            # Packed Occlusion/Roughness/Metalness — label channels individually when possible
+            entry["channelSwizzle"] = "RGB"
+            entry["semantics"] = {"Occlusion": "R", "Roughness": "G", "Metalness": "B"}
+        elif t.role in ROLE_SEMANTICS:
+            entry["semantics"] = ROLE_SEMANTICS[t.role]
+        textures_json.append(entry)
+    doc = {"textures": textures_json}
+    out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return out_path

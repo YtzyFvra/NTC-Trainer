@@ -1,0 +1,225 @@
+"""Command-line entry: discover mod textures and write NTC packages."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from ntc_trainer import __version__
+from ntc_trainer.backends import BackendError, NtcCliBackend, find_ntc_cli
+from ntc_trainer.discover import discover_groups, write_ntc_cli_manifest
+from ntc_trainer.package import new_manifest_skeleton, package_layout, write_manifest
+
+
+def _parse_describe_latent(raw: str) -> dict:
+    info: dict = {"grid_shape": None, "base_bits_per_pixel": None, "dimensions": None, "channels": None, "mips": None}
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if s.startswith("Dimensions:"):
+            info["dimensions"] = s.split(":", 1)[1].strip()
+        if s.startswith("Base compression rate:"):
+            info["base_bits_per_pixel"] = s.split(":", 1)[1].strip()
+        if s.startswith("Latent shape:"):
+            # e.g. --gridSizeScale 4 --numFeatures 16
+            parts = s.split(":", 1)[1].strip()
+            shape: dict = {"raw": parts}
+            toks = parts.split()
+            for i, tok in enumerate(toks):
+                if tok == "--gridSizeScale" and i + 1 < len(toks):
+                    shape["gridSizeScale"] = int(toks[i + 1])
+                if tok == "--numFeatures" and i + 1 < len(toks):
+                    shape["numFeatures"] = int(toks[i + 1])
+            info["grid_shape"] = shape
+    return info
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ntc-trainer",
+        description="Discover mod textures, compress with an external NTC backend, write a runtime NTC package.",
+    )
+    p.add_argument("--mod-dir", required=True, type=Path, help="Mod root directory containing textures")
+    p.add_argument("--out-dir", required=True, type=Path, help="Output package directory")
+    p.add_argument("--bits-per-pixel", type=float, default=5.0, help="Target bpp for ntc-cli (default 5)")
+    p.add_argument("--ntc-cli", type=str, default=None, help="Path to ntc-cli.exe (or set NTC_CLI)")
+    p.add_argument(
+        "--packaging-test-only",
+        action="store_true",
+        help="Only discover/group/write manifest + copy texture list; do NOT claim compression",
+    )
+    p.add_argument(
+        "--dry-run-discover",
+        action="store_true",
+        help="Print discovered groups as JSON and exit (no package write)",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    mod_dir: Path = args.mod_dir
+    if not mod_dir.is_dir():
+        print(f"error: mod dir not found: {mod_dir}", file=sys.stderr)
+        return 2
+
+    groups = discover_groups(mod_dir)
+    if args.dry_run_discover:
+        payload = {
+            "mod_dir": str(mod_dir.resolve()),
+            "groups": [
+                {
+                    "name": g.name,
+                    "textures": [
+                        {
+                            "relative": t.relative,
+                            "role": t.role,
+                            "color_space": t.color_space,
+                            "sha256": t.sha256,
+                        }
+                        for t in g.textures
+                    ],
+                }
+                for g in groups
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if not groups:
+        print("error: no textures found", file=sys.stderr)
+        return 2
+
+    out_dir: Path = args.out_dir
+    layout = package_layout(out_dir)
+    layout.data_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = out_dir / "_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    doc = new_manifest_skeleton("ntc-trainer", __version__)
+    doc["packaging_test_only"] = bool(args.packaging_test_only)
+    doc["mod_dir"] = str(mod_dir.resolve())
+
+    if args.ntc_cli:
+        backend = NtcCliBackend(Path(args.ntc_cli), auto_find=False)
+    else:
+        backend = NtcCliBackend(auto_find=True)
+    if not args.packaging_test_only and not backend.available():
+        print(
+            "error: NTC compression backend unavailable. "
+            "Set NTC_CLI / --ntc-cli, or pass --packaging-test-only for discover/manifest tests. "
+            "Refusing to write a fake compressed package.",
+            file=sys.stderr,
+        )
+        return 3
+
+    source_textures = []
+    group_entries = []
+    test_vectors = []
+
+    for g in groups:
+        for t in g.textures:
+            source_textures.append(
+                {
+                    "path": t.relative,
+                    "role": t.role,
+                    "color_space": t.color_space,
+                    "sha256": t.sha256,
+                    "group": g.name,
+                }
+            )
+            test_vectors.append(
+                {
+                    "name": f"sha256:{t.relative}",
+                    "kind": "content_hash",
+                    "path": t.relative,
+                    "expected_sha256": t.sha256,
+                    "atol": 0,
+                    "rtol": 0,
+                }
+            )
+
+        entry: dict = {
+            "name": g.name,
+            "textures": [
+                {"path": t.relative, "role": t.role, "color_space": t.color_space, "sha256": t.sha256}
+                for t in g.textures
+            ],
+            "latent": {
+                "grid_shape": None,
+                "notes": "Filled from ntc-cli --describe when real compression runs.",
+            },
+            "network": {
+                "type": "ntc_decoder_mlp",
+                "notes": "Weights live inside the .ntc binary; not duplicated in this manifest.",
+            },
+            "io": {
+                "input": "UV + latent features for this material group",
+                "output": "Reconstructed channels for listed textures",
+            },
+        }
+
+        if args.packaging_test_only:
+            entry["package_file"] = None
+            entry["compression"] = {
+                "backend": None,
+                "backend_command": None,
+                "bits_per_pixel": None,
+                "is_real_compression": False,
+                "is_packaging_test_only": True,
+            }
+        else:
+            man_path = work_dir / f"{g.name}.manifest.json"
+            write_ntc_cli_manifest(g, man_path)
+            ntc_path = layout.data_dir / f"{g.name}.ntc"
+            try:
+                result = backend.compress_group(
+                    manifest_path=man_path,
+                    output_ntc=ntc_path,
+                    bits_per_pixel=float(args.bits_per_pixel),
+                    work_dir=work_dir / g.name,
+                )
+            except BackendError as e:
+                print(f"error: compression failed for group {g.name}: {e}", file=sys.stderr)
+                return 4
+            entry["package_file"] = f"data/{g.name}.ntc"
+            entry["compression"] = {
+                "backend": result.backend_name,
+                "backend_command": result.command,
+                "bits_per_pixel": result.bits_per_pixel,
+                "is_real_compression": True,
+                "is_packaging_test_only": False,
+                "describe": {
+                    "bpp_lines": result.describe.get("bpp_lines"),
+                    "exit": result.describe.get("exit"),
+                },
+            }
+            # Keep raw describe in a sidecar to avoid huge manifests
+            (layout.data_dir / f"{g.name}.describe.txt").write_text(
+                str(result.describe.get("raw") or ""), encoding="utf-8"
+            )
+            parsed = _parse_describe_latent(str(result.describe.get("raw") or ""))
+            entry["latent"]["grid_shape"] = parsed.get("grid_shape")
+            entry["latent"]["dimensions"] = parsed.get("dimensions")
+            entry["latent"]["base_bits_per_pixel"] = parsed.get("base_bits_per_pixel")
+            entry["latent"]["notes"] = (
+                f"See data/{g.name}.describe.txt for full ntc-cli --describe output."
+            )
+
+        group_entries.append(entry)
+
+    doc["source_textures"] = source_textures
+    doc["groups"] = group_entries
+    doc["test_vectors"] = test_vectors
+    write_manifest(layout.manifest, doc)
+
+    print(f"wrote package: {layout.root}")
+    print(f"  groups: {len(group_entries)}")
+    print(f"  packaging_test_only: {doc['packaging_test_only']}")
+    print(f"  manifest: {layout.manifest}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
