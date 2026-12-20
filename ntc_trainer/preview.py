@@ -106,6 +106,12 @@ def build_preview_parser() -> argparse.ArgumentParser:
         help="Close the Vulkan preview host after N milliseconds",
     )
     add_compress_arguments(p)
+    p.add_argument(
+        "--language",
+        choices=("en", "zh"),
+        default="en",
+        help="Interface language of the preview Setting panel: en (default) or zh",
+    )
     return p
 
 
@@ -309,6 +315,7 @@ def _build_session(
     ntc_cli: Path | None,
     material_manifest: Path,
     ntc_path: Path,
+    language: str = "en",
 ) -> Path:
     role = str(featured.get("role") or "texture")
     name = str(group.get("name") or "material")
@@ -336,13 +343,14 @@ def _build_session(
         "material_manifest": str(material_manifest.resolve()),
         "output_ntc": str(ntc_path.resolve()),
         "ntc_cli": str(ntc_cli.resolve()) if ntc_cli is not None else "",
+        "language": "zh" if language == "zh" else "en",
     }
     # JSON nulls for missing optional ints
     for key in ("k_pixels_per_batch", "training_steps", "network_learning_rate", "learning_rate"):
         if session[key] is None:
             pass
     path = work_dir / "preview_session.json"
-    path.write_text(json.dumps(session, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(session, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
 
 
@@ -518,6 +526,7 @@ def run_preview(argv: list[str] | None = None) -> int:
         ntc_cli=backend.exe,
         material_manifest=material_manifest,
         ntc_path=ntc_path,
+        language=getattr(args, "language", "en") or "en",
     )
 
     print(

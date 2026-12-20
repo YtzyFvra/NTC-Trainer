@@ -45,5 +45,5 @@ if errorlevel 1 exit /b 1
 set "VKLIB=%ROOT%build\vulkan-1.lib"
 
 :have_lib
-cl /nologo /EHsc /O2 /std:c++17 /I"%INC%" /I"%ROOT%src" "%SRC%" /Fe"%OUT%" /Fo"%ROOT%build\main.obj" /link "%VKLIB%" user32.lib gdi32.lib /SUBSYSTEM:CONSOLE
+cl /nologo /EHsc /O2 /std:c++17 /utf-8 /I"%INC%" /I"%ROOT%src" "%SRC%" /Fe"%OUT%" /Fo"%ROOT%build\main.obj" /link "%VKLIB%" user32.lib gdi32.lib /SUBSYSTEM:CONSOLE
 exit /b %ERRORLEVEL%

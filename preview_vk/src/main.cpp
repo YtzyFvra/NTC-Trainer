@@ -6,10 +6,12 @@
 #define NOMINMAX
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <windows.h>
+#include <shellapi.h>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,12 +19,14 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "vulkan-1.lib")
 
@@ -59,10 +63,121 @@ struct Session {
   bool training = false;
   std::string loss_note;
   std::string status;
+  std::string language = "en";  // "en" (default) or "zh"
 };
 
+// ---------------------------------------------------------------------------
+// Unicode paths.
+// Internal path strings are UTF-8. Command-line arguments from the CRT are in
+// the ANSI code page, so argv is converted to UTF-8 once in main(). Session
+// JSON is UTF-8 and may contain \uXXXX escapes. Every file-system or process
+// API is called through its wide-character form.
+// ---------------------------------------------------------------------------
+
+static std::wstring utf8_to_wide(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  std::wstring w(size_t(n > 0 ? n : 0), L'\0');
+  if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+  return w;
+}
+
+static std::string wide_to_utf8(const std::wstring& w) {
+  if (w.empty()) return {};
+  int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+  std::string s(size_t(n > 0 ? n : 0), '\0');
+  if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
+  return s;
+}
+
+static std::string acp_to_utf8(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_ACP, 0, s.data(), int(s.size()), nullptr, 0);
+  std::wstring w(size_t(n > 0 ? n : 0), L'\0');
+  if (n > 0) MultiByteToWideChar(CP_ACP, 0, s.data(), int(s.size()), w.data(), n);
+  return wide_to_utf8(w);
+}
+
+static void append_utf8(std::string& out, uint32_t cp) {
+  if (cp < 0x80) {
+    out.push_back(char(cp));
+  } else if (cp < 0x800) {
+    out.push_back(char(0xC0 | (cp >> 6)));
+    out.push_back(char(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out.push_back(char(0xE0 | (cp >> 12)));
+    out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(char(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(char(0xF0 | (cp >> 18)));
+    out.push_back(char(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(char(0x80 | (cp & 0x3F)));
+  }
+}
+
+static int hex_digit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Decode JSON string escapes (including \uXXXX and surrogate pairs) into UTF-8.
+static std::string json_unescape(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    char c = raw[i];
+    if (c != '\\' || i + 1 >= raw.size()) {
+      out.push_back(c);
+      continue;
+    }
+    char e = raw[++i];
+    switch (e) {
+      case '"': out.push_back('"'); break;
+      case '\\': out.push_back('\\'); break;
+      case '/': out.push_back('/'); break;
+      case 'b': out.push_back('\b'); break;
+      case 'f': out.push_back('\f'); break;
+      case 'n': out.push_back('\n'); break;
+      case 'r': out.push_back('\r'); break;
+      case 't': out.push_back('\t'); break;
+      case 'u': {
+        auto read_hex4 = [&](size_t at, uint32_t& v) -> bool {
+          if (at + 4 > raw.size()) return false;
+          v = 0;
+          for (size_t k = 0; k < 4; ++k) {
+            int d = hex_digit(raw[at + k]);
+            if (d < 0) return false;
+            v = (v << 4) | uint32_t(d);
+          }
+          return true;
+        };
+        uint32_t cp = 0;
+        if (!read_hex4(i + 1, cp)) { out.push_back('\\'); out.push_back('u'); break; }
+        i += 4;
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 2 < raw.size() && raw[i + 1] == '\\' && raw[i + 2] == 'u') {
+          uint32_t lo = 0;
+          if (read_hex4(i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            i += 6;
+          }
+        }
+        append_utf8(out, cp);
+        break;
+      }
+      default:
+        out.push_back('\\');
+        out.push_back(e);
+        break;
+    }
+  }
+  return out;
+}
+
 static std::string read_file(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(utf8_to_wide(path).c_str(), std::ios::binary);
   if (!in) return {};
   std::ostringstream ss;
   ss << in.rdbuf();
@@ -82,7 +197,7 @@ static std::string json_get_string(const std::string& json, const std::string& k
     end = json.find('"', end + 1);
   }
   if (end == std::string::npos) return {};
-  return json.substr(pos + 1, end - pos - 1);
+  return json_unescape(json.substr(pos + 1, end - pos - 1));
 }
 
 static double json_get_number(const std::string& json, const std::string& key, double def) {
@@ -116,7 +231,9 @@ static bool json_get_bool(const std::string& json, const std::string& key, bool 
 static RgbaImage load_image_bgra(const std::string& path) {
   RgbaImage out;
   int w = 0, h = 0, n = 0;
-  stbi_uc* data = stbi_load(path.c_str(), &w, &h, &n, 4);
+  std::string bytes = read_file(path);
+  stbi_uc* data = bytes.empty() ? nullptr
+      : stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()), int(bytes.size()), &w, &h, &n, 4);
   if (!data) {
     throw std::runtime_error("failed to load image: " + path);
   }
@@ -190,6 +307,82 @@ struct GpuImage {
   uint32_t width = 0;
   uint32_t height = 0;
 };
+
+
+// Setting panel interface language. Text is UTF-8; drawing uses the wide GDI API
+// with a CJK-capable font so Chinese labels render correctly.
+struct PanelText {
+  const char* setting;
+  const char* dashboard;
+  const char* current_loss;
+  const char* min_loss;
+  const char* current_minus_min;
+  const char* step;
+  const char* learning_rate;
+  const char* training;
+  const char* on;
+  const char* off;
+  const char* controls;
+  const char* fields[5];
+  const char* default_value;
+  const char* apply;
+  const char* batch_note;
+};
+
+static const PanelText kPanelEn = {
+    "Setting", "NTC material dashboard", "Current Loss", "Min Loss", "Current - Min", "Step",
+    "Learning Rate", "Training", "ON", "OFF", "View / Train controls",
+    {"Residual amp", "kPixelsPerBatch", "trainingSteps", "bitsPerPixel", "network LR"},
+    "default", "[ Apply / Recompress ]",
+    "kPixelsPerBatch = kilopixels/step on GPU via ntc-cli. Lower it to reduce VRAM.",
+};
+
+static const PanelText kPanelZh = {
+    "设置", "NTC 材质面板", "当前 Loss", "最小 Loss", "当前 - 最小", "步数",
+    "学习率", "训练", "开", "关", "查看 / 训练控制",
+    {"残差放大", "kPixelsPerBatch", "训练步数", "每像素位数", "网络学习率"},
+    "默认", "[ 应用 / 重新压缩 ]",
+    "kPixelsPerBatch 是 GPU 上 ntc-cli 每步处理的千像素数。显存不足时请调低。",
+};
+
+static const PanelText& panel_text(const Session& s) {
+  return s.language == "zh" ? kPanelZh : kPanelEn;
+}
+
+// Translate status / note sentences written by the preview pipeline or by Apply.
+static std::string localize_message(const Session& s, const std::string& msg) {
+  if (s.language != "zh" || msg.empty()) return msg;
+  static const std::pair<const char*, const char*> table[] = {
+      {"Training OFF (viewing compressed material)", "训练关闭（正在查看已压缩材质）"},
+      {"Viewing compressed material", "正在查看已压缩材质"},
+      {"Current Loss is reconstruction MSE (reference vs decompressed MLP). "
+       "Training PSNR history was not stored in this package.",
+       "当前 Loss 是重建均方误差（参考图与 MLP 解压结果之差）。此压缩包未保存训练 PSNR 历史。"},
+      {"Current/Min Loss derived from recorded ntc-cli intermediate PSNR lines.",
+       "当前/最小 Loss 由记录的 ntc-cli 中间 PSNR 计算得出。"},
+      {"Recompress finished", "重新压缩完成"},
+      {"Compressing with ntc-cli (Vulkan)...", "正在用 ntc-cli（Vulkan）压缩..."},
+      {"Settings stored. Provide ntc-cli + material to live-recompress.",
+       "设置已保存。需要 ntc-cli 和材质才能实时重新压缩。"},
+      {"Invalid number", "无效数字"},
+  };
+  for (const auto& kv : table) {
+    if (msg == kv.first) return kv.second;
+  }
+  const std::string exit_prefix = "Compress exit ";
+  if (msg.rfind(exit_prefix, 0) == 0) return "压缩退出码 " + msg.substr(exit_prefix.size());
+  const std::string fail_prefix = "Recompress failed: ";
+  if (msg.rfind(fail_prefix, 0) == 0) return "重新压缩失败：" + msg.substr(fail_prefix.size());
+  return msg;
+}
+
+static size_t utf8_char_len(unsigned char c) {
+  if (c < 0x80) return 1;
+  if ((c & 0xE0) == 0xC0) return 2;
+  if ((c & 0xF0) == 0xE0) return 3;
+  if ((c & 0xF8) == 0xF0) return 4;
+  return 1;
+}
 
 class PreviewApp {
  public:
@@ -403,7 +596,7 @@ class PreviewApp {
 
   void write_settings_out() {
     if (session.settings_out.empty()) return;
-    std::ofstream out(session.settings_out, std::ios::binary);
+    std::ofstream out(utf8_to_wide(session.settings_out).c_str(), std::ios::binary);
     out << "{\n";
     out << "  \"residual_amp\": " << session.residual_amp << ",\n";
     out << "  \"k_pixels_per_batch\": " << session.k_pixels_per_batch << ",\n";
@@ -450,12 +643,12 @@ class PreviewApp {
     std::string log_path = session.work_dir.empty() ? "preview_compress.log" : (session.work_dir + "\\preview_compress.log");
     std::string full = cmd.str() + " > \"" + log_path + "\" 2>&1";
     // cmd /s /c strips only the outer quotes, so a quoted executable path stays intact.
-    int rc = std::system(("cmd /d /s /c \"" + full + "\"").c_str());
+    int rc = _wsystem((L"cmd /d /s /c \"" + utf8_to_wide(full) + L"\"").c_str());
 
     std::string log = read_file(log_path);
     // decompress
     std::string dec_dir = session.work_dir + "\\recompress_dec";
-    CreateDirectoryA(dec_dir.c_str(), nullptr);
+    CreateDirectoryW(utf8_to_wide(dec_dir).c_str(), nullptr);
     std::ostringstream dcmd;
     dcmd << "\"" << session.ntc_cli << "\""
          << " --loadCompressed=\"" << session.output_ntc << "\""
@@ -463,7 +656,7 @@ class PreviewApp {
          << " --bcFormat=none --imageFormat=bmp --vk";
     std::string dlog = session.work_dir + "\\preview_decompress.log";
     std::string dfull = dcmd.str() + " > \"" + dlog + "\" 2>&1";
-    std::system(("cmd /d /s /c \"" + dfull + "\"").c_str());
+    _wsystem((L"cmd /d /s /c \"" + utf8_to_wide(dfull) + L"\"").c_str());
 
     // reload mlp from same filename stem as before
     try {
@@ -472,26 +665,28 @@ class PreviewApp {
       auto slash = mlp_name.find_last_of("\\/");
       std::string base = (slash == std::string::npos) ? mlp_name : mlp_name.substr(slash + 1);
       std::string candidate = dec_dir + "\\" + base;
-      WIN32_FIND_DATAA fd;
-      HANDLE h = FindFirstFileA((dec_dir + "\\*.bmp").c_str(), &fd);
+      WIN32_FIND_DATAW fd;
+      const std::wstring pattern = utf8_to_wide(dec_dir + "\\*.bmp");
+      HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
       if (h != INVALID_HANDLE_VALUE) {
         // If exact name missing, take first bmp (single-map sessions) or matching
         bool loaded = false;
         do {
-          std::string p = dec_dir + "\\" + fd.cFileName;
-          if (_stricmp(fd.cFileName, base.c_str()) == 0) {
+          std::string fname = wide_to_utf8(fd.cFileName);
+          std::string p = dec_dir + "\\" + fname;
+          if (_stricmp(fname.c_str(), base.c_str()) == 0) {
             mlp_img = load_image_bgra(p);
             session.mlp_path = p;
             loaded = true;
             break;
           }
-        } while (FindNextFileA(h, &fd));
+        } while (FindNextFileW(h, &fd));
         if (!loaded) {
           // reset and take first
           FindClose(h);
-          h = FindFirstFileA((dec_dir + "\\*.bmp").c_str(), &fd);
+          h = FindFirstFileW(pattern.c_str(), &fd);
           if (h != INVALID_HANDLE_VALUE) {
-            std::string p = dec_dir + "\\" + fd.cFileName;
+            std::string p = dec_dir + "\\" + wide_to_utf8(fd.cFileName);
             mlp_img = load_image_bgra(p);
             session.mlp_path = p;
             loaded = true;
@@ -687,20 +882,25 @@ class PreviewApp {
     FillRect(hdc, &rc, br);
     DeleteObject(br);
     SetBkMode(hdc, TRANSPARENT);
+    const bool zh = session.language == "zh";
+    const PanelText& L = panel_text(session);
     auto text = [&](int x, int y, const char* s, COLORREF c) {
       SetTextColor(hdc, c);
-      TextOutA(hdc, x, y, s, int(std::strlen(s)));
+      std::wstring ws = utf8_to_wide(s);
+      TextOutW(hdc, x, y, ws.c_str(), int(ws.size()));
     };
-    HFONT font = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    const wchar_t* face = zh ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t* face_sm = zh ? L"Microsoft YaHei UI" : L"Consolas";
+    HFONT font = CreateFontW(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH | FF_SWISS, "Segoe UI");
-    HFONT font_sm = CreateFontA(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             DEFAULT_PITCH | FF_SWISS, face);
+    HFONT font_sm = CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, "Consolas");
+                                DEFAULT_PITCH | FF_SWISS, face_sm);
     HGDIOBJ oldf = SelectObject(hdc, font);
-    text(16, 12, "Setting", RGB(0x4f, 0xc1, 0xff));
+    text(16, 12, L.setting, RGB(0x4f, 0xc1, 0xff));
     SelectObject(hdc, font_sm);
-    text(16, 36, "NTC material dashboard", RGB(0x9a, 0x9a, 0x9a));
+    text(16, 36, L.dashboard, RGB(0x9a, 0x9a, 0x9a));
 
     char line[256];
     int y = 64;
@@ -710,40 +910,47 @@ class PreviewApp {
       y += 28;
     };
     std::snprintf(line, sizeof(line), "%.6g", session.current_loss);
-    row("Current Loss", line);
+    row(L.current_loss, line);
     std::snprintf(line, sizeof(line), "%.6g @ %d", session.min_loss, session.min_loss_step);
-    row("Min Loss", line);
+    row(L.min_loss, line);
     std::snprintf(line, sizeof(line), "%.6g", session.current_loss - session.min_loss);
-    row("Current - Min", line);
+    row(L.current_minus_min, line);
     std::snprintf(line, sizeof(line), "%d", session.step);
-    row("Step", line);
+    row(L.step, line);
     if (session.has_learning_rate) std::snprintf(line, sizeof(line), "%.6g", session.learning_rate);
-    else std::snprintf(line, sizeof(line), "n/a");
-    row("Learning Rate", line);
-    std::snprintf(line, sizeof(line), "%s", session.training ? "ON" : "OFF");
-    row("Training", line);
+    else std::snprintf(line, sizeof(line), "%s", zh ? "无" : "n/a");
+    row(L.learning_rate, line);
+    std::snprintf(line, sizeof(line), "%s", session.training ? L.on : L.off);
+    row(L.training, line);
 
     y += 8;
-    text(16, y, "View / Train controls", RGB(0x4f, 0xc1, 0xff));
+    text(16, y, L.controls, RGB(0x4f, 0xc1, 0xff));
     y += 24;
-    const char* labels[5] = {"Residual amp", "kPixelsPerBatch", "trainingSteps", "bitsPerPixel", "network LR"};
+    const char* const* labels = L.fields;
     for (int i = 0; i < 5; ++i) {
       std::string val = (editing && focused_field == i) ? (edit_buf + "|") : field_value(i);
-      if (val.empty()) val = "default";
+      if (val.empty()) val = L.default_value;
       COLORREF lc = (focused_field == i) ? RGB(0x4f, 0xc1, 0xff) : RGB(0xd4, 0xd4, 0xd4);
       text(16, y, labels[i], RGB(0x9a, 0x9a, 0x9a));
       text(170, y, val.c_str(), lc);
       y += 28;
     }
     y += 8;
-    text(16, y, "[ Apply / Recompress ]", RGB(0x89, 0xd1, 0x85));
+    text(16, y, L.apply, RGB(0x89, 0xd1, 0x85));
     y += 28;
     // wrap status/note roughly
     auto wrap = [&](const std::string& s, COLORREF c) {
       std::string cur;
-      for (char ch : s) {
-        cur.push_back(ch);
-        if (cur.size() >= 42 || ch == '\n') {
+      size_t cols = 0;
+      for (size_t i = 0; i < s.size();) {
+        size_t len = utf8_char_len(static_cast<unsigned char>(s[i]));
+        if (i + len > s.size()) len = 1;
+        char ch = s[i];
+        cur.append(s, i, len);
+        cols += len >= 3 ? 2 : 1;  // CJK glyphs are about twice as wide
+        i += len;
+        if (cols >= 42 || ch == '\n') {
+          cols = 0;
           text(16, y, cur.c_str(), c);
           y += 18;
           cur.clear();
@@ -754,9 +961,9 @@ class PreviewApp {
         y += 18;
       }
     };
-    wrap(session.status, RGB(0xf4, 0x87, 0x71));
-    wrap(session.loss_note, RGB(0xce, 0x91, 0x78));
-    wrap("kPixelsPerBatch = kilopixels/step on GPU via ntc-cli. Lower it to reduce VRAM.", RGB(0xce, 0x91, 0x78));
+    wrap(localize_message(session, session.status), RGB(0xf4, 0x87, 0x71));
+    wrap(localize_message(session, session.loss_note), RGB(0xce, 0x91, 0x78));
+    wrap(L.batch_note, RGB(0xce, 0x91, 0x78));
 
     SelectObject(hdc, oldf);
     DeleteObject(font);
@@ -779,7 +986,7 @@ class PreviewApp {
     wc.lpszClassName = L"NTCTrainerVulkanPreview";
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(IDC_ARROW));
     RegisterClassExW(&wc);
-    std::wstring title(session.title.begin(), session.title.end());
+    std::wstring title = utf8_to_wide(session.title);
     hwnd = CreateWindowExW(0, wc.lpszClassName, title.c_str(),
                            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                            80, 60, 1400, 820, nullptr, nullptr, hinstance, nullptr);
@@ -1071,6 +1278,7 @@ static Session load_session(const std::string& path) {
   s.settings_out = json_get_string(json, "settings_out");
   s.loss_note = json_get_string(json, "loss_note");
   s.status = json_get_string(json, "status");
+  s.language = json_get_string(json, "language");
   s.current_loss = json_get_number(json, "current_loss", 0.0);
   s.min_loss = json_get_number(json, "min_loss", s.current_loss);
   s.min_loss_step = int(json_get_number(json, "min_loss_step", 0));
@@ -1099,11 +1307,24 @@ int main(int argc, char** argv) {
     std::string session_path;
     int auto_close_ms = -1;
     std::string screenshot;
-    for (int i = 1; i < argc; ++i) {
-      std::string a = argv[i];
-      if (a == "--session" && i + 1 < argc) session_path = argv[++i];
-      else if (a == "--auto-close-ms" && i + 1 < argc) auto_close_ms = std::atoi(argv[++i]);
-      else if (a == "--screenshot" && i + 1 < argc) screenshot = argv[++i];
+    // Read arguments as UTF-16 so non-ASCII paths survive regardless of the
+    // ANSI code page the CRT used to build argv.
+    std::vector<std::string> args_utf8;
+    {
+      int wargc = 0;
+      LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+      if (wargv) {
+        for (int i = 0; i < wargc; ++i) args_utf8.push_back(wide_to_utf8(wargv[i]));
+        LocalFree(wargv);
+      } else {
+        for (int i = 0; i < argc; ++i) args_utf8.push_back(acp_to_utf8(argv[i]));
+      }
+    }
+    for (size_t i = 1; i < args_utf8.size(); ++i) {
+      std::string a = args_utf8[i];
+      if (a == "--session" && i + 1 < argc) session_path = args_utf8[++i];
+      else if (a == "--auto-close-ms" && i + 1 < argc) auto_close_ms = std::atoi(args_utf8[++i].c_str());
+      else if (a == "--screenshot" && i + 1 < argc) screenshot = args_utf8[++i];
       else if (a == "--vk") { /* accepted for CLI compatibility */ }
       else if (a == "--help") {
         std::puts("ntc-trainer-preview-vk --session session.json [--auto-close-ms N]");

@@ -114,6 +114,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="With --preview, path to the Vulkan preview host (or set NTC_PREVIEW_VK)",
     )
+    p.add_argument(
+        "--language",
+        choices=("en", "zh"),
+        default="en",
+        help="With --preview, interface language of the preview and its Setting panel (default en)",
+    )
     return p
 
 
@@ -155,6 +161,8 @@ def _maybe_open_preview(args, *, package_dir: Path, mod_dir: Path) -> None:
         preview_argv.extend(["--network-learning-rate", str(args.network_learning_rate)])
     if getattr(args, "preview_vk", None):
         preview_argv.extend(["--preview-vk", str(args.preview_vk)])
+    if getattr(args, "language", "en") and args.language != "en":
+        preview_argv.extend(["--language", str(args.language)])
     print("opening NTC-Trainer Vulkan material preview ...", file=sys.stderr)
     rc = run_preview(preview_argv)
     if rc != 0:
