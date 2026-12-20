@@ -119,16 +119,17 @@ These flags are forwarded to external `ntc-cli` when set. Omit them to keep the 
 
 Invalid or unreasonably large values fail with a clear error before compression starts.
 
-## Material preview
+## Material preview (Vulkan)
 
-Open a three-pane preview (Reference / Decompressed / Residual) with a Settings panel:
+The material preview window is an **external Vulkan/ImGui presenter** (not a Tkinter window). NTC-Trainer prepares reference textures and launches the host with `--vk` so the three panes (Reference / MLP / Residual) and the Settings panel are presented through Vulkan.
 
 ```bat
 set NTC_CLI=C:\path\to\ntc-cli.exe
+set NTC_PREVIEW_VK=C:\path\to\ntc-preview-vk.exe
 python -m ntc_trainer preview --package OUT_DIR --mod-dir MOD_DIR
 ```
 
-Optional: `--group`, `--texture`, `--residual-amp`, `--screenshot PATH`, `--auto-close-ms N`.
+Optional: `--group`, `--screenshot PATH`, `--auto-close-ms N`, `--preview-vk PATH`.
 
 Or pack and then preview:
 
@@ -136,7 +137,7 @@ Or pack and then preview:
 python -m ntc_trainer --mod-dir MOD_DIR --out-dir OUT_DIR --preview
 ```
 
-The window title is `NTC-Trainer — Material Preview — <group> / <texture>`. Decompression uses Vulkan by default (`--graphics-api vulkan`). The Settings panel shows current/min loss, step, learning rate, residual amplification, and the batch / training controls above.
+The window title identifies **NTC-Trainer — Material Preview**. In the Settings panel, `kPixelsPerBatch`, training steps, and learning rates apply to a **new Vulkan compression** started from that panel. CLI flags such as `--k-pixels-per-batch` still control one-click `ntc-cli` packaging. This repository does not vendor NVIDIA SDK source or binaries.
 
 ## Tests (no GPU required for most)
 

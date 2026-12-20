@@ -1,10 +1,18 @@
-"""Tests for compress options validation and preview helpers (no GPU required)."""
+"""Tests for compress options and Vulkan preview host wiring (no GPU window required)."""
 
 from __future__ import annotations
 
+import argparse
 import unittest
+from pathlib import Path
 
-from ntc_trainer.options import CompressOptions, OptionError, compress_options_from_args, add_compress_arguments
+from ntc_trainer.options import (
+    CompressOptions,
+    OptionError,
+    add_compress_arguments,
+    compress_options_from_args,
+)
+from ntc_trainer.preview_host import PreviewHostError, build_preview_vk_command
 from ntc_trainer.preview_ui import (
     compute_residual_rgb,
     mean_mse_loss,
@@ -13,7 +21,6 @@ from ntc_trainer.preview_ui import (
     update_metrics_from_psnr,
     PreviewMetrics,
 )
-import argparse
 
 
 class CompressOptionsTests(unittest.TestCase):
@@ -43,6 +50,31 @@ class CompressOptionsTests(unittest.TestCase):
         opts = compress_options_from_args(ns)
         self.assertEqual(opts.k_pixels_per_batch, 512)
         self.assertEqual(opts.training_steps, 128)
+
+
+class PreviewHostCommandTests(unittest.TestCase):
+    def test_requires_vulkan(self) -> None:
+        with self.assertRaises(PreviewHostError):
+            build_preview_vk_command(
+                exe=Path("ntc-preview-vk.exe"),
+                material_path=Path("Manifest.json"),
+                ntc_path=Path("a.ntc"),
+                graphics_api="dx12",
+            )
+
+    def test_builds_vk_command(self) -> None:
+        cmd = build_preview_vk_command(
+            exe=Path("ntc-preview-vk.exe"),
+            material_path=Path("work") / "Manifest.json",
+            ntc_path=Path("pkg") / "data" / "g.ntc",
+            graphics_api="vulkan",
+            adapter=0,
+        )
+        self.assertEqual(cmd[0], str(Path("ntc-preview-vk.exe").resolve()))
+        self.assertIn("--vk", cmd)
+        self.assertIn("--ntc", cmd)
+        self.assertIn("--adapter", cmd)
+        self.assertIn("0", cmd)
 
 
 class ProgressParseTests(unittest.TestCase):

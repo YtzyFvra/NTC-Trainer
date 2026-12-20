@@ -100,14 +100,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--preview",
         action="store_true",
         help=(
-            "After a successful pack, open the NTC-Trainer three-pane material preview "
-            "(Reference / Decompressed / Residual)."
+            "After a successful pack, open the NTC-Trainer Vulkan material preview "
+            "(Reference / MLP / Residual + Settings)."
         ),
     )
     p.add_argument("--preview-group", type=str, default=None, help="With --preview, group name to show")
     p.add_argument("--preview-texture", type=str, default=None, help="With --preview, texture path or role")
     p.add_argument("--preview-screenshot", type=Path, default=None, help="With --preview, PrintWindow PNG path")
     p.add_argument("--preview-auto-close-ms", type=int, default=None, help="With --preview, auto-close delay")
+    p.add_argument(
+        "--preview-vk",
+        type=str,
+        default=None,
+        help="With --preview, path to the Vulkan preview host (or set NTC_PREVIEW_VK)",
+    )
     return p
 
 
@@ -147,7 +153,9 @@ def _maybe_open_preview(args, *, package_dir: Path, mod_dir: Path) -> None:
         preview_argv.extend(["--num-features", str(args.num_features)])
     if getattr(args, "network_learning_rate", None) is not None:
         preview_argv.extend(["--network-learning-rate", str(args.network_learning_rate)])
-    print("opening NTC-Trainer material preview ...", file=sys.stderr)
+    if getattr(args, "preview_vk", None):
+        preview_argv.extend(["--preview-vk", str(args.preview_vk)])
+    print("opening NTC-Trainer Vulkan material preview ...", file=sys.stderr)
     rc = run_preview(preview_argv)
     if rc != 0:
         print(f"warning: preview exited with code {rc}", file=sys.stderr)
