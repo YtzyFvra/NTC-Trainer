@@ -26,12 +26,12 @@ The `kind` field is fixed to `"ntc"`, and shares the same manifest approach as a
 ### groups[] fields
 
 - `name`: group name
-- `textures[]`: source textures in this group
+- `textures[]`: source textures in this group. Each entry also records `ntc_texture_name`, the unique name given to the texture in the external tool; `ntc-cli` writes the decompressed image `<ntc_texture_name>.bmp`.
 - `package_file`: `.ntc` path relative to the package root; may be `null` for a packaging test
 - `latent`: latent grid shape (filled from `ntc-cli --describe` after real compression)
 - `network`: decode-network description (the weights are inside the `.ntc`)
 - `compression`:
-  - `backend` / `backend_command`
+  - `backend` / `backend_command`: the recorded command uses the bare tool name (for example `ntc-cli`) instead of the executable path, and paths inside the package are relative to the package root
   - `graphics_api`: `vulkan` or `dx12`, the API explicitly passed to `ntc-cli`
   - `bits_per_pixel`
   - `is_real_compression`
@@ -61,7 +61,8 @@ For each texture in the group, fixed texels of mip level 0 are sampled at these 
 | `group` | Group name |
 | `package_file` | Payload to decompress, relative to the package root |
 | `texture` | Source texture path, identifies which decompressed image to read |
-| `texture_role` | Role used as the decompressed image name |
+| `texture_role` | Role of the source texture (informational; not used as the image name) |
+| `decompressed_image` | File name of the decompressed image this vector was read from |
 | `mip` | Always `0` |
 | `x`, `y` | Texel coordinates, origin at the top-left |
 | `width`, `height` | Decompressed image size |
@@ -87,3 +88,13 @@ Packaging-test packages (`packaging_test_only = true`) contain only content-hash
 - Do not write a fake `.ntc` when the backend is unavailable.
 - Do not record fake decompressed values when decompression is unavailable.
 - Do not put NVIDIA RTXNTC SDK source or binaries in this repository; call only an installed `ntc-cli`.
+
+## Paths in the manifest
+
+The manifest contains no machine-specific locations. The source mod directory is not recorded, texture paths are relative to the mod directory, and payload paths are relative to the package root. In `backend_command`, the executable is stored as the tool name `ntc-cli`, and file arguments are relative to the package root (for example `--loadManifest=_work/SomeMat.manifest.json` and `--saveCompressed=data/SomeMat.ntc`). Before writing, the tool scans every string in the manifest, including nested fields, and refuses to write it if any drive-letter path, UNC path, or POSIX absolute path is found.
+
+## Matching decompressed images to textures
+
+Each texture in a group gets a unique `ntc_texture_name`. It is the source file stem when all stems in the group are distinct (ignoring case). If two stems are equal, the relative path without extension is encoded with `__` in place of `/`. If distinct safe names still cannot be formed, packaging fails with an error.
+
+The role is not used as the name, because two textures in one group can share a role, and `ntc-cli` rejects duplicate texture names. When reading decompressed images, each texture is matched by its `ntc_texture_name`. For older packages without that field, the source file stem is tried, then the role only if that role belongs to exactly one texture in the group. If an image is missing, or one image would be paired with two textures, the check fails with a clear error instead of pairing the wrong image.

@@ -289,5 +289,174 @@ class MissingDecompressorTests(unittest.TestCase):
         self.assertTrue(any("no decompressed_texel" in m for m in messages), msg="\n".join(messages))
 
 
+def _manifest_absolute_hits(package_dir: Path) -> list[str]:
+    import re
+
+    from ntc_trainer.paths import find_absolute_paths
+
+    text = (package_dir / "manifest.json").read_text(encoding="utf-8")
+    doc = json.loads(text)
+    hits = [f"{where}={value}" for where, value in find_absolute_paths(doc)]
+    # Also scan the raw text for drive letters and UNC prefixes.
+    for m in re.finditer(r"[A-Za-z]:(?:\\\\|/)", text):
+        hits.append("raw:" + text[max(0, m.start() - 20) : m.end() + 20])
+    return hits
+
+
+def _external_ntc_cli() -> str | None:
+    import os
+    import shutil
+
+    env = os.environ.get("NTC_CLI")
+    if env and Path(env).is_file():
+        return env
+    return shutil.which("ntc-cli") or shutil.which("ntc-cli.exe")
+
+
+class ManifestPathTests(unittest.TestCase):
+    def test_detector(self) -> None:
+        from ntc_trainer.paths import looks_absolute, portable_command
+
+        self.assertTrue(looks_absolute("Q:" + chr(92) + "mods" + chr(92) + "a.png"))
+        self.assertTrue(looks_absolute("--loadManifest=Q:/mods/a.json"))
+        self.assertTrue(looks_absolute(chr(92) * 2 + "server" + chr(92) + "share"))
+        self.assertTrue(looks_absolute("/srv/mods/a.png"))
+        self.assertFalse(looks_absolute("SomeMat/SomeMat_BaseColor.png"))
+        self.assertFalse(looks_absolute("--bitsPerPixel=5.0"))
+        self.assertFalse(looks_absolute("data/SomeMat.ntc"))
+        root = Path(__file__).resolve().parent / "_out_portable_root"
+        cmd = [str(root / "tools" / "ntc-cli.exe"), "--loadManifest=" + str(root / "_work" / "G.manifest.json"), "--vk"]
+        self.assertEqual(
+            portable_command(cmd, root),
+            ["ntc-cli", "--loadManifest=_work/G.manifest.json", "--vk"],
+        )
+
+    def test_packaging_manifest_has_no_absolute_paths(self) -> None:
+        fix = Path(__file__).resolve().parent / "fixtures" / "synthetic_mod"
+        out = Path(__file__).resolve().parent / "_out_paths_packaging"
+        _wipe_dir(out)
+        rc = cli_main(["--mod-dir", str(fix.resolve()), "--out-dir", str(out.resolve()), "--packaging-test-only"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(_manifest_absolute_hits(out), [])
+        doc = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("mod_dir", doc)
+
+    def test_real_manifest_has_no_absolute_paths(self) -> None:
+        exe = _external_ntc_cli()
+        if not exe:
+            self.skipTest("external ntc-cli not available (set NTC_CLI)")
+        fix = Path(__file__).resolve().parent / "fixtures" / "synthetic_mod64"
+        out = Path(__file__).resolve().parent / "_out_paths_real"
+        _wipe_dir(out)
+        rc = cli_main(["--mod-dir", str(fix.resolve()), "--out-dir", str(out.resolve()), "--ntc-cli", exe])
+        self.assertEqual(rc, 0)
+        self.assertEqual(_manifest_absolute_hits(out), [])
+        doc = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("mod_dir", doc)
+        cmd = doc["groups"][0]["compression"]["backend_command"]
+        self.assertEqual(cmd[0], "ntc-cli")
+        self.assertIn("--loadManifest=_work/SomeMat.manifest.json", cmd)
+        self.assertIn("--saveCompressed=data/SomeMat.ntc", cmd)
+        passed, failed, messages = check_package(out, fix, ntc_cli=exe)
+        self.assertEqual(failed, 0, msg="\n".join(messages))
+
+
+class SameRoleMatchingTests(unittest.TestCase):
+    def _refs(self, rels: list[str]):
+        from ntc_trainer.discover import TextureRef
+
+        return [TextureRef(Path(r), r, "BaseColor", "srgb", "0" * 64, "g") for r in rels]
+
+    def test_names_use_stem_not_role(self) -> None:
+        from ntc_trainer.discover import assign_ntc_texture_names
+
+        names = assign_ntc_texture_names(
+            self._refs(["SomeMat/SomeMat_BaseColor.png", "SomeMat/SomeMat_Albedo.png", "SomeMat/SomeMat_Normal.png"])
+        )
+        self.assertEqual(
+            names,
+            {
+                "SomeMat/SomeMat_BaseColor.png": "SomeMat_BaseColor",
+                "SomeMat/SomeMat_Albedo.png": "SomeMat_Albedo",
+                "SomeMat/SomeMat_Normal.png": "SomeMat_Normal",
+            },
+        )
+
+    def test_duplicate_stems_use_relative_path(self) -> None:
+        from ntc_trainer.discover import assign_ntc_texture_names
+
+        names = assign_ntc_texture_names(self._refs(["A/Wood_BaseColor.png", "B/Wood_BaseColor.png"]))
+        self.assertEqual(names["A/Wood_BaseColor.png"], "A__Wood_BaseColor")
+        self.assertEqual(names["B/Wood_BaseColor.png"], "B__Wood_BaseColor")
+
+    def test_same_role_maps_uniquely(self) -> None:
+        from ntc_trainer.vectors import map_decompressed_images
+
+        textures = [
+            {"path": "SomeMat/SomeMat_BaseColor.png", "role": "BaseColor", "ntc_texture_name": "SomeMat_BaseColor"},
+            {"path": "SomeMat/SomeMat_Albedo.png", "role": "BaseColor", "ntc_texture_name": "SomeMat_Albedo"},
+        ]
+        images = [Path("d/SomeMat_Albedo.bmp"), Path("d/SomeMat_BaseColor.bmp")]
+        m = map_decompressed_images(images, textures)
+        self.assertEqual(m["SomeMat/SomeMat_BaseColor.png"].name, "SomeMat_BaseColor.bmp")
+        self.assertEqual(m["SomeMat/SomeMat_Albedo.png"].name, "SomeMat_Albedo.bmp")
+
+    def test_same_role_without_distinct_names_fails(self) -> None:
+        from ntc_trainer.vectors import ImageMatchError, map_decompressed_images
+
+        # Older role-named output: one image called BaseColor for two BaseColor textures.
+        textures = [
+            {"path": "SomeMat/SomeMat_BaseColor.png", "role": "BaseColor"},
+            {"path": "SomeMat/SomeMat_Albedo.png", "role": "BaseColor"},
+        ]
+        with self.assertRaises(ImageMatchError):
+            map_decompressed_images([Path("d/BaseColor.bmp")], textures)
+        # Two textures must never share one image.
+        textures2 = [
+            {"path": "SomeMat/SomeMat_BaseColor.png", "role": "BaseColor", "ntc_texture_name": "BaseColor"},
+            {"path": "SomeMat/SomeMat_Albedo.png", "role": "BaseColor", "ntc_texture_name": "BaseColor"},
+        ]
+        with self.assertRaises(ImageMatchError):
+            map_decompressed_images([Path("d/BaseColor.bmp")], textures2)
+
+    def test_real_same_role_group(self) -> None:
+        exe = _external_ntc_cli()
+        if not exe:
+            self.skipTest("external ntc-cli not available (set NTC_CLI)")
+        base = Path(__file__).resolve().parent / "_out_same_role"
+        _wipe_dir(base)
+        mod = base / "mod" / "SomeMat"
+        src64 = Path(__file__).resolve().parent / "fixtures" / "synthetic_mod64" / "SomeMat"
+        mod.mkdir(parents=True)
+        (mod / "SomeMat_BaseColor.png").write_bytes((src64 / "SomeMat_BaseColor.png").read_bytes())
+        (mod / "SomeMat_Normal.png").write_bytes((src64 / "SomeMat_Normal.png").read_bytes())
+        # Second BaseColor-role texture with a different constant color.
+        _png_rgb(mod / "SomeMat_Albedo.png", 64, 64, (20, 220, 60))
+        out = base / "pkg"
+        rc = cli_main(["--mod-dir", str((base / "mod").resolve()), "--out-dir", str(out.resolve()), "--ntc-cli", exe])
+        self.assertEqual(rc, 0)
+        doc = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        names = {t["path"]: t["ntc_texture_name"] for t in doc["groups"][0]["textures"]}
+        self.assertEqual(names["SomeMat/SomeMat_Albedo.png"], "SomeMat_Albedo")
+        self.assertEqual(names["SomeMat/SomeMat_BaseColor.png"], "SomeMat_BaseColor")
+        roles = [t["role"] for t in doc["groups"][0]["textures"]]
+        self.assertEqual(roles.count("BaseColor"), 2)
+        by_tex: dict[str, list[dict]] = {}
+        for v in doc["test_vectors"]:
+            if v.get("kind") == "decompressed_texel":
+                by_tex.setdefault(v["texture"], []).append(v)
+        self.assertEqual(by_tex["SomeMat/SomeMat_BaseColor.png"][0]["decompressed_image"], "SomeMat_BaseColor.bmp")
+        self.assertEqual(by_tex["SomeMat/SomeMat_Albedo.png"][0]["decompressed_image"], "SomeMat_Albedo.bmp")
+        # The two same-role textures must carry their own colors, not the same image.
+        base_rgb = by_tex["SomeMat/SomeMat_BaseColor.png"][0]["expected"]
+        alb_rgb = by_tex["SomeMat/SomeMat_Albedo.png"][0]["expected"]
+        self.assertLessEqual(abs(base_rgb[0] - 200), 3)
+        self.assertLessEqual(abs(alb_rgb[1] - 220), 3)
+        self.assertNotEqual(base_rgb, alb_rgb)
+        self.assertEqual(_manifest_absolute_hits(out), [])
+        passed, failed, messages = check_package(out, base / "mod", ntc_cli=exe)
+        self.assertEqual(failed, 0, msg="\n".join(messages))
+
+
 if __name__ == "__main__":
     unittest.main()

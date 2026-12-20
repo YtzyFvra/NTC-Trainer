@@ -32,23 +32,68 @@ def sample_positions(width: int, height: int) -> list[tuple[int, int]]:
     return out
 
 
-def find_decompressed_image(images: list[Path], texture: dict[str, Any]) -> Path:
-    """Match a manifest texture to the BMP written by ntc-cli.
+class ImageMatchError(ValueError):
+    """Raised when decompressed images cannot be mapped uniquely to source textures."""
 
-    ntc-cli names each output after the texture name in its manifest, which this
-    tool sets to the texture role. Fall back to the source file stem.
+
+def map_decompressed_images(
+    images: list[Path], textures: list[dict[str, Any]]
+) -> dict[str, Path]:
+    """Map each texture path to exactly one decompressed image.
+
+    The primary key is the recorded ntc_texture_name (the name ntc-cli writes
+    the output file after). Without it, the source file stem is used, and the
+    role only as a last resort for older packages, and only when that role
+    belongs to exactly one texture in the group. Any ambiguity, missing image,
+    or image claimed by two textures raises ImageMatchError.
     """
-    by_stem = {p.stem.lower(): p for p in images}
-    role = str(texture.get("role") or "")
-    if role.lower() in by_stem:
-        return by_stem[role.lower()]
-    stem = Path(str(texture.get("path") or "")).stem
-    if stem.lower() in by_stem:
-        return by_stem[stem.lower()]
-    raise FileNotFoundError(
-        f"no decompressed image for texture {texture.get('path')!r} (role {role!r}); "
-        f"got {[p.name for p in images]}"
-    )
+    by_stem: dict[str, list[Path]] = {}
+    for img in images:
+        by_stem.setdefault(img.stem.lower(), []).append(img)
+
+    role_counts: dict[str, int] = {}
+    for t in textures:
+        role = str(t.get("role") or t.get("texture_role") or "").lower()
+        role_counts[role] = role_counts.get(role, 0) + 1
+
+    mapping: dict[str, Path] = {}
+    claimed: dict[Path, str] = {}
+    for t in textures:
+        path = str(t.get("path") or "")
+        recorded = t.get("ntc_texture_name")
+        stem = Path(path).stem
+        role = str(t.get("role") or t.get("texture_role") or "")
+        chosen: Path | None = None
+        tried: list[str] = []
+        if recorded:
+            keys = [str(recorded)]
+        else:
+            keys = [stem]
+            if role and role_counts.get(role.lower(), 0) == 1 and role.lower() != stem.lower():
+                keys.append(role)
+        for key in keys:
+            tried.append(key)
+            hits = by_stem.get(key.lower(), [])
+            if len(hits) > 1:
+                raise ImageMatchError(
+                    f"several decompressed images are named {key!r}: {[h.name for h in hits]}"
+                )
+            if len(hits) == 1:
+                chosen = hits[0]
+                break
+        if chosen is None:
+            raise ImageMatchError(
+                f"no decompressed image for texture {path!r} (tried names {tried}); "
+                f"available: {sorted(p.name for p in images)}"
+            )
+        if chosen in claimed:
+            raise ImageMatchError(
+                f"decompressed image {chosen.name!r} would be used for both "
+                f"{claimed[chosen]!r} and {path!r}; refusing to pair textures ambiguously"
+            )
+        claimed[chosen] = path
+        mapping[path] = chosen
+    return mapping
 
 
 def _used_channels(img: Image8) -> list[int]:
@@ -69,8 +114,9 @@ def make_numeric_vectors(
     graphics_api: str,
 ) -> list[dict[str, Any]]:
     vectors: list[dict[str, Any]] = []
+    image_map = map_decompressed_images(images, textures)
     for tex in textures:
-        img = read_bmp(find_decompressed_image(images, tex))
+        img = read_bmp(image_map[tex["path"]])
         ch_idx = _used_channels(img)
         ch_names = [img.channels[i] for i in ch_idx]
         for x, y in sample_positions(img.width, img.height):
@@ -83,6 +129,7 @@ def make_numeric_vectors(
                     "package_file": package_file,
                     "texture": tex["path"],
                     "texture_role": tex.get("role"),
+                    "decompressed_image": image_map[tex["path"]].name,
                     "mip": 0,
                     "x": x,
                     "y": y,

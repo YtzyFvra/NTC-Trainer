@@ -10,10 +10,16 @@ from pathlib import Path
 from ntc_trainer import __version__
 from ntc_trainer.backends import BackendError, NtcCliBackend
 from ntc_trainer.backends.ntc_cli import DEFAULT_GRAPHICS_API, GRAPHICS_APIS
-from ntc_trainer.discover import discover_groups, write_ntc_cli_manifest
+from ntc_trainer.discover import (
+    TextureNameError,
+    assign_ntc_texture_names,
+    discover_groups,
+    write_ntc_cli_manifest,
+)
 from ntc_trainer.images import ImageReadError
 from ntc_trainer.package import new_manifest_skeleton, package_layout, write_manifest
-from ntc_trainer.vectors import make_numeric_vectors
+from ntc_trainer.paths import find_absolute_paths, portable_command
+from ntc_trainer.vectors import ImageMatchError, make_numeric_vectors
 
 
 def _parse_describe_latent(raw: str) -> dict:
@@ -108,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
 
     doc = new_manifest_skeleton("ntc-trainer", __version__)
     doc["packaging_test_only"] = bool(args.packaging_test_only)
-    doc["mod_dir"] = str(mod_dir.resolve())
+    # Do not record mod_dir: it is a machine-specific absolute path.
 
     if args.ntc_cli:
         backend = NtcCliBackend(Path(args.ntc_cli), auto_find=False, graphics_api=args.graphics_api)
@@ -149,10 +155,21 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
 
+        try:
+            ntc_names = assign_ntc_texture_names(g.textures)
+        except TextureNameError as e:
+            print(f"error: group {g.name}: {e}", file=sys.stderr)
+            return 6
         entry: dict = {
             "name": g.name,
             "textures": [
-                {"path": t.relative, "role": t.role, "color_space": t.color_space, "sha256": t.sha256}
+                {
+                    "path": t.relative,
+                    "role": t.role,
+                    "color_space": t.color_space,
+                    "sha256": t.sha256,
+                    "ntc_texture_name": ntc_names[t.relative],
+                }
                 for t in g.textures
             ],
             "latent": {
@@ -195,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
             entry["package_file"] = f"data/{g.name}.ntc"
             entry["compression"] = {
                 "backend": result.backend_name,
-                "backend_command": result.command,
+                "backend_command": portable_command(result.command, layout.root, result.backend_name),
                 "graphics_api": backend.graphics_api,
                 "bits_per_pixel": result.bits_per_pixel,
                 "is_real_compression": True,
@@ -233,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
                     images=images,
                     graphics_api=backend.graphics_api,
                 )
-            except (BackendError, ImageReadError, FileNotFoundError, OSError) as e:
+            except (BackendError, ImageReadError, ImageMatchError, FileNotFoundError, OSError) as e:
                 print(
                     f"error: could not build numeric test vectors for group {g.name}: {e}\n"
                     "The package manifest was not written. Refusing to record fake decompressed values.",
@@ -253,6 +270,14 @@ def main(argv: list[str] | None = None) -> int:
     doc["source_textures"] = source_textures
     doc["groups"] = group_entries
     doc["test_vectors"] = test_vectors
+    leaks = find_absolute_paths(doc)
+    if leaks:
+        print(
+            "error: refusing to write a manifest containing machine-specific absolute paths: "
+            + "; ".join(f"{where}={value!r}" for where, value in leaks),
+            file=sys.stderr,
+        )
+        return 7
     write_manifest(layout.manifest, doc)
 
     print(f"wrote package: {layout.root}")

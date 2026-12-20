@@ -13,7 +13,7 @@ from ntc_trainer.backends.base import BackendError
 from ntc_trainer.backends.ntc_cli import GRAPHICS_APIS, NtcCliBackend
 from ntc_trainer.images import ImageReadError, read_bmp
 from ntc_trainer.package import load_package
-from ntc_trainer.vectors import VECTOR_KIND, compare_texel, find_decompressed_image
+from ntc_trainer.vectors import VECTOR_KIND, ImageMatchError, compare_texel, map_decompressed_images
 
 
 def sha256_file(path: Path) -> str:
@@ -69,7 +69,6 @@ def _check_numeric_vectors(
                 )
             continue
 
-        textures_by_path = {t.get("path"): t for t in group.get("textures", [])}
         with tempfile.TemporaryDirectory(prefix="ntc-check-") as tmp:
             tmp_dir = Path(tmp)
             try:
@@ -82,16 +81,26 @@ def _check_numeric_vectors(
             img_dir = tmp_dir / "img"
             images = sorted(p for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() == ".bmp")
             cache: dict[str, Any] = {}
+            group_textures = list(group.get("textures", []))
+            image_map: dict[str, Path] | None = None
+            map_error: str | None = None
+            try:
+                image_map = map_decompressed_images(images, group_textures)
+            except ImageMatchError as e:
+                map_error = str(e)
+            textures_by_path = {t.get("path"): t for t in group_textures}
             for tv in vectors_in_order(tvs):
                 name = tv.get("name", "?")
                 tex_path = str(tv.get("texture") or "")
                 try:
                     if tex_path not in cache:
-                        tex = textures_by_path.get(tex_path) or {
-                            "path": tex_path,
-                            "role": tv.get("texture_role"),
-                        }
-                        cache[tex_path] = read_bmp(find_decompressed_image(images, tex))
+                        if image_map is None:
+                            raise ImageMatchError(map_error or "could not map decompressed images")
+                        if tex_path not in image_map:
+                            raise ImageMatchError(
+                                f"texture {tex_path!r} is not listed in group {group.get('name')!r}"
+                            )
+                        cache[tex_path] = read_bmp(image_map[tex_path])
                     img = cache[tex_path]
                     x, y = int(tv["x"]), int(tv["y"])
                     if int(tv.get("width", img.width)) != img.width or int(tv.get("height", img.height)) != img.height:
@@ -112,7 +121,7 @@ def _check_numeric_vectors(
                     atol = float(tv.get("atol", 0))
                     rtol = float(tv.get("rtol", 0))
                     ok, worst = compare_texel(expected, actual, atol, rtol)
-                except (KeyError, TypeError, ValueError, FileNotFoundError, ImageReadError) as e:
+                except (KeyError, TypeError, ValueError, FileNotFoundError, ImageReadError, ImageMatchError) as e:
                     failed += 1
                     messages.append(f"FAIL {name}: {e}")
                     continue

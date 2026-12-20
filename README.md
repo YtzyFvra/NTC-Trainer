@@ -80,6 +80,10 @@ Training/compression is a **replaceable backend**. The first version includes an
 - It **never** records fake decompressed values.
 - On success, the manifest records `backend`, the full command line, `graphics_api`, and `bits_per_pixel`.
 
+The generated `manifest.json` contains no machine-specific absolute paths: the mod directory is not recorded, and `backend_command` stores the tool name `ntc-cli` with paths relative to the package root.
+
+Each texture gets a unique `ntc_texture_name` based on its source file name, so two textures with the same role in one group stay distinguishable in the decompressed output.
+
 ## Tests (no GPU required)
 
 ```bat

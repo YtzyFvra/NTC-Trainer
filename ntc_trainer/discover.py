@@ -123,6 +123,41 @@ def discover_groups(mod_dir: Path) -> list[TextureGroup]:
     return [buckets[k] for k in sorted(buckets)]
 
 
+class TextureNameError(ValueError):
+    """Raised when textures in one group cannot be given distinct ntc-cli names."""
+
+
+_UNSAFE_NAME_CHARS = set('/\\|:*?"<>')
+
+
+def _name_is_safe(name: str) -> bool:
+    return bool(name) and not any(c in _UNSAFE_NAME_CHARS or ord(c) < 32 for c in name)
+
+
+def assign_ntc_texture_names(textures: list[TextureRef]) -> dict[str, str]:
+    """Choose the ntc-cli texture name for each texture in one group.
+
+    ntc-cli names each decompressed output file after the texture name, and
+    rejects duplicate names. The role is not unique (two textures can share a
+    role), so the source file stem is used instead. If two stems in the group
+    are equal (ignoring case), the relative path without extension is encoded
+    with "__" in place of "/". If the names still cannot be made distinct and
+    safe, raise TextureNameError instead of letting outputs collide.
+    """
+    stems = [Path(t.relative).stem for t in textures]
+    lower = [s.lower() for s in stems]
+    if len(set(lower)) == len(lower) and all(_name_is_safe(s) for s in stems):
+        return {t.relative: s for t, s in zip(textures, stems)}
+    encoded = ["__".join(Path(t.relative).with_suffix("").parts) for t in textures]
+    lower = [e.lower() for e in encoded]
+    if len(set(lower)) == len(lower) and all(_name_is_safe(e) for e in encoded):
+        return {t.relative: e for t, e in zip(textures, encoded)}
+    raise TextureNameError(
+        "cannot assign distinct decompressed image names for textures "
+        + ", ".join(t.relative for t in textures)
+    )
+
+
 def write_ntc_cli_manifest(group: TextureGroup, out_path: Path) -> Path:
     """Write an ntc-cli JSON image manifest for one material group.
 
@@ -146,6 +181,7 @@ def write_ntc_cli_manifest(group: TextureGroup, out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     man_dir = out_path.parent.resolve()
     textures_json = []
+    names = assign_ntc_texture_names(group.textures)
     for t in ordered:
         try:
             rel_name = Path(os.path.relpath(t.path.resolve(), man_dir)).as_posix()
@@ -153,7 +189,7 @@ def write_ntc_cli_manifest(group: TextureGroup, out_path: Path) -> Path:
             rel_name = str(t.path.resolve())
         entry: dict = {
             "fileName": rel_name,
-            "name": t.role,
+            "name": names[t.relative],
             "isSRGB": t.color_space == "srgb",
             "bcFormat": "BC7",
         }
