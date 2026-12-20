@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -18,17 +19,33 @@ class PreviewHostError(RuntimeError):
     """Raised when the Vulkan preview host is missing or fails to start."""
 
 
+def _candidate_app_roots() -> list[Path]:
+    roots: list[Path] = []
+    if getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+    roots.append(Path(__file__).resolve().parent.parent)  # repo / release root
+    out: list[Path] = []
+    seen: set[str] = set()
+    for r in roots:
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
 def _repo_preview_vk() -> Path | None:
-    """Return preview_vk/bin/ntc-trainer-preview-vk(.exe) next to the package, if present."""
-    here = Path(__file__).resolve().parent
-    root = here.parent  # repo root (ntc_trainer/..)
-    candidates = [
-        root / "preview_vk" / "bin" / "ntc-trainer-preview-vk.exe",
-        root / "preview_vk" / "bin" / "ntc-trainer-preview-vk",
-    ]
-    for c in candidates:
-        if c.is_file():
-            return c
+    """Return preview_vk/bin/ntc-trainer-preview-vk(.exe) next to the app or checkout."""
+    names = ("ntc-trainer-preview-vk.exe", "ntc-trainer-preview-vk")
+    for app_root in _candidate_app_roots():
+        for name in names:
+            for candidate in (
+                app_root / "preview_vk" / "bin" / name,
+                app_root / "bin" / name,
+                app_root / name,
+            ):
+                if candidate.is_file():
+                    return candidate
     return None
 
 
@@ -52,7 +69,6 @@ def find_preview_vk(explicit: str | None = None) -> Path | None:
     if which:
         return Path(which)
     return None
-
 
 def build_preview_vk_command(
     *,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,36 @@ def graphics_api_args(graphics_api: str) -> list[str]:
         ) from None
 
 
+def _candidate_app_roots() -> list[Path]:
+    """Roots next to a frozen GUI/CLI exe or the source checkout."""
+    roots: list[Path] = []
+    if getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+    # ntc_trainer/backends -> repo / release root
+    roots.append(Path(__file__).resolve().parent.parent.parent)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for r in roots:
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def _sidecar_ntc_cli() -> Path | None:
+    names = ("ntc-cli.exe", "ntc-cli")
+    for root in _candidate_app_roots():
+        for name in names:
+            for candidate in (
+                root / name,
+                root / "bin" / name,
+            ):
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
 def find_ntc_cli(explicit: str | None = None) -> Path | None:
     if explicit:
         p = Path(explicit)
@@ -39,6 +70,9 @@ def find_ntc_cli(explicit: str | None = None) -> Path | None:
         p = Path(env)
         if p.is_file():
             return p
+    bundled = _sidecar_ntc_cli()
+    if bundled is not None:
+        return bundled
     which = shutil.which("ntc-cli") or shutil.which("ntc-cli.exe")
     if which:
         return Path(which)

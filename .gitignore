@@ -13,3 +13,7 @@ runs/
 tests/_last_unittest.txt
 # preview_vk build intermediates
 preview_vk/build/
+
+# PyInstaller GUI build outputs (local only)
+dist/
+build/pyinstaller-gui/

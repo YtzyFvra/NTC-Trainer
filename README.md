@@ -152,6 +152,33 @@ Tests use the synthetic textures under `tests/fixtures/synthetic_mod`. They do n
 
 Local experiment outputs can go under `runs/` (gitignored).
 
+
+## Desktop GUI (Windows)
+
+A tkinter GUI is included for users who prefer not to use the command line:
+
+```bash
+python -m ntc_trainer gui
+```
+
+Or build a double-clickable Windows executable (requires PyInstaller):
+
+```bash
+python tools/build_gui.py
+```
+
+The GUI lets you browse the mod directory and output directory, edit compress
+options (including kPixelsPerBatch for VRAM control), start packing with the
+same pipeline as `python -m ntc_trainer`, and open the Vulkan three-pane preview
+for a finished package. Defaults match the CLI where applicable; kPixelsPerBatch
+defaults to 64 in the form as a practical VRAM starting point.
+
+The build does **not** bundle NVIDIA ntc-cli or its DLLs. For a local release
+folder, place ntc-cli.exe (and libntc.dll, dstorage.dll, dstoragecore.dll)
+in a bin/ directory next to the GUI exe, and place ntc-trainer-preview-vk.exe
+under preview_vk/bin/. The GUI resolves those sidecars automatically when the
+optional ntc-cli path field is left blank.
+
 ## License
 
 GPL-3.0 (see `LICENSE`). Do not add NVIDIA SDK source or binaries to this repository.
