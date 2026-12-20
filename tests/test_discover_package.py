@@ -458,5 +458,133 @@ class SameRoleMatchingTests(unittest.TestCase):
         self.assertEqual(failed, 0, msg="\n".join(messages))
 
 
+
+class SkyrimRoleAndDdsTests(unittest.TestCase):
+    def test_skyrim_short_suffixes(self) -> None:
+        from ntc_trainer.discover import role_and_prefix
+
+        cases = [
+            ("AppleAle_B", "BaseColor", "AppleAle"),
+            ("AppleAle_N", "Normal", "AppleAle"),
+            ("AppleAle_EM", "Emissive", "AppleAle"),
+            ("FireSaltsCocktail_G", "Gloss", "FireSaltsCocktail"),
+            ("XelzazBugMusk_Low_BugMusk_BaseColor", "BaseColor", "XelzazBugMusk_Low_BugMusk"),
+            ("XelzazBugMusk_Low_BugMusk_Metallic", "Metallic", "XelzazBugMusk_Low_BugMusk"),
+            ("XelzazBugMusk_Low_BugMusk_Normal", "Normal", "XelzazBugMusk_Low_BugMusk"),
+            ("RooviStand_Roovi_BaseColorDiffuse", "BaseColor", "RooviStand_Roovi"),
+            ("RooviStand_Roovi_NormalCombined", "Normal", "RooviStand_Roovi"),
+            ("RooviStand_Roovi_Metallic_e", "Metallic", "RooviStand_Roovi"),
+            ("guar_n", "Normal", "guar"),
+            ("cuirass2_b_n", "Normal", "cuirass2_b"),
+            ("torch_d", "BaseColor", "torch"),
+            ("torch_n", "Normal", "torch"),
+            ("ore_iron_e", "Emissive", "ore_iron"),
+            ("banner", "BaseColor", "banner"),
+        ]
+        for stem, role, prefix in cases:
+            got_role, got_prefix = role_and_prefix(stem)
+            self.assertEqual(got_role, role, msg=stem)
+            self.assertEqual(got_prefix, prefix, msg=stem)
+
+    def test_short_suffix_does_not_misclassify_plain_names(self) -> None:
+        from ntc_trainer.discover import role_and_prefix
+
+        # Unsuffixed Skyrim diffuse maps default to BaseColor.
+        for stem in ("banner", "1", "guar4-bandedguarcharger", "dlc2banner03bbb", "head", "robe"):
+            role, prefix = role_and_prefix(stem)
+            self.assertEqual(role, "BaseColor", msg=stem)
+            self.assertEqual(prefix, stem, msg=stem)
+        # Single-letter short roles still require separator.
+        self.assertEqual(role_and_prefix("textureB")[0], "BaseColor")
+        self.assertEqual(role_and_prefix("textureN")[0], "BaseColor")
+
+    def test_discover_dds_and_skyrim_grouping(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        root = Path(__file__).resolve().parent / "_out_skyrim_dds_mod"
+        _wipe_dir(root)
+        food = root / "textures" / "food"
+        food.mkdir(parents=True)
+
+        def write_dds(path: Path, rgb: tuple[int, int, int]) -> None:
+            im = Image.new("RGBA", (8, 8), (*rgb, 255))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            im.save(path, format="DDS")
+
+        write_dds(food / "AppleAle_B.dds", (200, 40, 40))
+        write_dds(food / "AppleAle_N.dds", (128, 128, 255))
+        write_dds(food / "AppleAle_EM.dds", (10, 10, 10))
+        write_dds(food / "Propylon_G.dds", (90, 90, 90))
+        write_dds(food / "Propylon_B.dds", (20, 20, 20))
+        # Plain name must stay Unknown and not join the AppleAle group by mistake.
+        write_dds(food / "banner.dds", (1, 2, 3))
+
+        groups = {g.name: g for g in discover_groups(root)}
+        self.assertIn("textures_food_AppleAle", groups)
+        apple = groups["textures_food_AppleAle"]
+        roles = sorted(t.role for t in apple.textures)
+        self.assertEqual(roles, ["BaseColor", "Emissive", "Normal"])
+        self.assertIn("textures_food_Propylon", groups)
+        prop = groups["textures_food_Propylon"]
+        self.assertEqual(sorted(t.role for t in prop.textures), ["BaseColor", "Gloss"])
+        self.assertIn("textures_food_banner", groups)
+        self.assertEqual(groups["textures_food_banner"].textures[0].role, "BaseColor")
+
+    def test_convert_dds_to_png_for_backend(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        from ntc_trainer.convert import materialize_group_for_backend
+        from ntc_trainer.discover import TextureGroup, TextureRef
+
+        root = Path(__file__).resolve().parent / "_out_convert_dds"
+        _wipe_dir(root)
+        src = root / "mod" / "Mat_B.dds"
+        src.parent.mkdir(parents=True)
+        Image.new("RGBA", (8, 8), (200, 40, 40, 255)).save(src, format="DDS")
+        group = TextureGroup(
+            name="Mat",
+            textures=[
+                TextureRef(src, "Mat_B.dds", "BaseColor", "srgb", "0" * 64, "Mat"),
+            ],
+        )
+        prepared = materialize_group_for_backend(group, root / "work")
+        self.assertEqual(prepared.textures[0].relative, "Mat_B.dds")
+        self.assertEqual(prepared.textures[0].path.suffix.lower(), ".png")
+        self.assertTrue(prepared.textures[0].path.is_file())
+        im = Image.open(prepared.textures[0].path)
+        im.load()
+        self.assertEqual(im.size, (8, 8))
+
+    def test_convert_fails_clearly_without_pillow(self) -> None:
+        from ntc_trainer.convert import ConversionError, convert_texture_to_png
+
+        root = Path(__file__).resolve().parent / "_out_convert_no_pil"
+        _wipe_dir(root)
+        src = root / "a.dds"
+        src.parent.mkdir(parents=True)
+        src.write_bytes(b"not a real dds")
+        with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            # Force ImportError path inside convert by shadowing the import.
+            import builtins
+
+            real_import = builtins.__import__
+
+            def fake_import(name, *args, **kwargs):
+                if name == "PIL" or name.startswith("PIL."):
+                    raise ImportError("mocked missing pillow")
+                return real_import(name, *args, **kwargs)
+
+            with mock.patch("builtins.__import__", side_effect=fake_import):
+                with self.assertRaises(ConversionError) as ctx:
+                    convert_texture_to_png(src, root / "a.png")
+        self.assertIn("Pillow", str(ctx.exception))
+        self.assertIn("Refusing", str(ctx.exception))
+
+
+
 if __name__ == "__main__":
     unittest.main()

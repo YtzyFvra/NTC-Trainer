@@ -1,22 +1,31 @@
 # NTC-Trainer
 
-A simple one-command Python tool for players and developers. Point it at a mod directory. It discovers and groups the textures, calls an externally installed NTC training tool such as `ntc-cli`, and writes an **NTC neural package** that a runtime can load.
+A simple one-command Python tool for players and developers. Point it at a mod directory. It discovers and groups the textures (including DDS), converts formats that `ntc-cli` cannot read, calls an externally installed NTC training tool such as `ntc-cli`, writes an **NTC neural package**, and verifies content hashes plus decompressed mip-0 test vectors.
 
 This repository covers the package format and the training/export step.
 
 ## Requirements
 
-- Python 3.10+ (standard library only; no required third-party packages)
+- Python 3.10+
+- For **DDS / BMP sources**: [Pillow](https://pypi.org/project/pillow/) (`pip install pillow`). If a mod contains DDS and Pillow is missing or cannot decode a file, the command fails with a clear error and does not invent pixel data.
 - For **real compression** and for **checking numeric test vectors**: an installed NVIDIA NTC command-line tool `ntc-cli`. Do not copy the SDK into this repository.
   - Set the path with the environment variable `NTC_CLI` or the `--ntc-cli` option, or put `ntc-cli` on `PATH`.
 
-## One command
+## One-click usage
+
+One command discovers textures under a mod directory, groups them, converts DDS when needed, compresses with Vulkan by default, writes the package to `--out-dir` (never into the mod tree), and runs the package checker:
 
 ```bat
 python -m ntc_trainer --mod-dir "D:\Mods\MyMod" --out-dir "D:\Out\MyMod-ntc" --bits-per-pixel 5
 ```
 
-After compression, each group payload is decompressed again with `ntc-cli` and numeric test vectors are recorded for fixed texels. If decompression fails, the command exits with a non-zero code and does not write the manifest.
+With an explicit `ntc-cli` path:
+
+```bat
+python -m ntc_trainer --mod-dir "D:\Mods\MyMod" --out-dir "D:\Out\MyMod-ntc" --ntc-cli "C:\Tools\ntc\ntc-cli.exe" --graphics-api vulkan
+```
+
+After a successful write the checker runs automatically. Pass `--skip-check` only if you want to defer verification. If conversion, compression, vector capture, or the checker fails, the command exits with a non-zero code. On compression failure the manifest is not written; the tool never records fake decompressed values.
 
 ### Graphics API
 
@@ -26,10 +35,6 @@ The graphics API is chosen explicitly with `--graphics-api`:
 - `dx12`: passes `--dx12` to `ntc-cli`.
 
 The API is never guessed from the path of the executable, and DX12 is never selected silently. The chosen API is recorded per group as `compression.graphics_api`.
-
-```bat
-python -m ntc_trainer --mod-dir "D:\Mods\MyMod" --out-dir "D:\Out\MyMod-ntc" --ntc-cli "C:\Tools\ntc\ntc-cli.exe" --graphics-api vulkan
-```
 
 Discovery only (does not write a package):
 
@@ -43,7 +48,7 @@ If the backend is unavailable and you only want to exercise discovery, the manif
 python -m ntc_trainer --mod-dir ".\tests\fixtures\synthetic_mod" --out-dir ".\out-packaging-test" --packaging-test-only
 ```
 
-Check a package:
+Check a package separately:
 
 ```bat
 python -m ntc_trainer.check .\out-packaging-test --mod-dir .\tests\fixtures\synthetic_mod
@@ -57,13 +62,21 @@ python -m ntc_trainer.check "D:\Out\MyMod-ntc" --mod-dir "D:\Mods\MyMod" --ntc-c
 
 The checker verifies the source content hashes and, for `decompressed_texel` vectors, decompresses each `.ntc` payload again and compares the sampled texels with the recorded values within `atol`/`rtol`. If a package has numeric vectors and `ntc-cli` is not available, the check **fails**. A real compressed group without numeric vectors also fails.
 
-## Texture grouping (first version)
+## Texture discovery and grouping
+
+Supported source extensions: `.png`, `.tga`, `.jpg`, `.jpeg`, `.exr`, `.bmp`, `.dds`.
 
 Textures are grouped by relative directory plus filename prefix. The suffix identifies the role, for example:
 
 - `SomeMat_BaseColor.png` -> group `SomeMat`, role BaseColor (sRGB)
 - `SomeMat_Normal.png` -> Normal (linear)
 - `SomeMat_ORM.png` -> ORM (linear)
+- Skyrim-style short suffixes: `_B` / `_D` (BaseColor), `_N` (Normal), `_EM` / `_E` (Emissive), `_G` (Gloss)
+- Also recognized: `BaseColorDiffuse`, `NormalCombined`, `Metallic` / `Metallic_e`, and common long names (`albedo`, `roughness`, …)
+
+Single-letter Skyrim suffixes require a separator (`_` or `-`) before the letter so `bannerN` is not treated as Normal. Plain unsuffixed names such as `banner` or `1` default to BaseColor (classic Skyrim diffuse).
+
+DDS (including common BC1/BC3/BC5/BC7) is decoded with Pillow and written as PNG under the package work directory before `ntc-cli` runs. Source hashes in the package still refer to the original files.
 
 An unrecognized suffix is recorded as `Unknown` and still enters the group.
 
@@ -84,13 +97,15 @@ The generated `manifest.json` contains no machine-specific absolute paths: the m
 
 Each texture gets a unique `ntc_texture_name` based on its source file name, so two textures with the same role in one group stay distinguishable in the decompressed output.
 
-## Tests (no GPU required)
+## Tests (no GPU required for most)
 
 ```bat
 python -m unittest discover -s tests -v
 ```
 
-Tests use the synthetic textures under `tests/fixtures/synthetic_mod`. They do not include game or mod assets. Real compression and numeric-vector checks need a GPU and an external `ntc-cli`.
+Tests use the synthetic textures under `tests/fixtures/synthetic_mod`. They do not include game or mod assets. Real compression and numeric-vector checks need a GPU and an external `ntc-cli`. DDS conversion tests need Pillow.
+
+Local experiment outputs can go under `runs/` (gitignored).
 
 ## License
 

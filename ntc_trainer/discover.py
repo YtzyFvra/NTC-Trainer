@@ -10,17 +10,60 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-IMAGE_EXTS = {".png", ".tga", ".jpg", ".jpeg", ".exr", ".bmp"}
+# Source formats discovered on disk. DDS is converted before ntc-cli sees it.
+IMAGE_EXTS = {".png", ".tga", ".jpg", ".jpeg", ".exr", ".bmp", ".dds"}
 
+# Role detection. Longer / explicit names first. Skyrim short suffixes
+# (_B, _N, _G, _D, _E) and _EM require a separator before the token so a
+# trailing letter alone does not misclassify ordinary stems.
+# Unsuffixed names default to BaseColor (classic Skyrim diffuse).
 ROLE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("BaseColor", re.compile(r"(?:^|[_\-\s])(basecolor|albedo|diffuse|color|bc)(\d*)$", re.I)),
-    ("Normal", re.compile(r"(?:^|[_\-\s])(normal|nrm|nor)(\d*)$", re.I)),
+    (
+        "BaseColor",
+        re.compile(
+            r"(?:^|[_\-\s])(basecolordiffuse|basecolor|albedo|diffuse|color|bc)(\d*)$",
+            re.I,
+        ),
+    ),
+    (
+        "Normal",
+        re.compile(
+            r"(?:^|[_\-\s])(normalcombined|normalmap|normal|nrm|nor)(\d*)$",
+            re.I,
+        ),
+    ),
     ("ORM", re.compile(r"(?:^|[_\-\s])(orm|arm|rma)(\d*)$", re.I)),
     ("Roughness", re.compile(r"(?:^|[_\-\s])(roughness|rough)(\d*)$", re.I)),
-    ("Metallic", re.compile(r"(?:^|[_\-\s])(metallic|metalness|metal)(\d*)$", re.I)),
+    # Optional trailing _e appears on some Skyrim PBR metallic maps.
+    (
+        "Metallic",
+        re.compile(
+            r"(?:^|[_\-\s])(metallic|metalness|metal)(?:_e)?(\d*)$",
+            re.I,
+        ),
+    ),
     ("AO", re.compile(r"(?:^|[_\-\s])(ao|ambientocclusion|occlusion)(\d*)$", re.I)),
-    ("Emissive", re.compile(r"(?:^|[_\-\s])(emissive|emission|emit)(\d*)$", re.I)),
+    (
+        "Emissive",
+        re.compile(
+            r"(?:^|[_\-\s])(emissive|emission|emit|em)(\d*)$",
+            re.I,
+        ),
+    ),
+    (
+        "Gloss",
+        re.compile(
+            r"(?:^|[_\-\s])(glossiness|gloss|smoothness)(\d*)$",
+            re.I,
+        ),
+    ),
     ("Opacity", re.compile(r"(?:^|[_\-\s])(opacity|alpha|mask)(\d*)$", re.I)),
+    # Skyrim short suffixes (separator required).
+    ("BaseColor", re.compile(r"[_\-](b)(\d*)$", re.I)),
+    ("BaseColor", re.compile(r"[_\-](d)(\d*)$", re.I)),  # classic diffuse
+    ("Normal", re.compile(r"[_\-](n)(\d*)$", re.I)),
+    ("Gloss", re.compile(r"[_\-](g)(\d*)$", re.I)),
+    ("Emissive", re.compile(r"[_\-](e)(\d*)$", re.I)),  # classic emissive/glow
 ]
 
 ROLE_COLOR_SPACE = {
@@ -31,6 +74,7 @@ ROLE_COLOR_SPACE = {
     "Metallic": "linear",
     "AO": "linear",
     "Emissive": "srgb",
+    "Gloss": "linear",
     "Opacity": "linear",
 }
 
@@ -41,8 +85,13 @@ ROLE_SEMANTICS = {
     "Metallic": {"Metalness": "R"},
     "AO": {"Occlusion": "R"},
     "Emissive": {"Emissive": "RGB"},
+    "Gloss": {"Glossiness": "R"},
     "Opacity": {"AlphaMask": "R"},
 }
+
+ROLE_PREFERRED_ORDER = [
+    "BaseColor", "Normal", "ORM", "Roughness", "Metallic", "AO", "Emissive", "Gloss", "Opacity", "Unknown",
+]
 
 
 @dataclass
@@ -78,7 +127,8 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def _role_and_prefix(stem: str) -> tuple[str, str]:
+def role_and_prefix(stem: str) -> tuple[str, str]:
+    """Return (role, group_prefix) for a filename stem."""
     for role, pat in ROLE_PATTERNS:
         m = pat.search(stem)
         if m:
@@ -86,7 +136,12 @@ def _role_and_prefix(stem: str) -> tuple[str, str]:
             if not prefix:
                 prefix = stem
             return role, prefix
-    return "Unknown", stem
+    # Classic Skyrim diffuse maps are often unsuffixed.
+    return "BaseColor", stem
+
+
+# Backwards-compatible private alias used by older tests/callers.
+_role_and_prefix = role_and_prefix
 
 
 def iter_images(root: Path) -> Iterable[Path]:
@@ -101,7 +156,7 @@ def discover_groups(mod_dir: Path) -> list[TextureGroup]:
     buckets: dict[str, TextureGroup] = {}
     for path in iter_images(mod_dir):
         rel = path.relative_to(mod_dir).as_posix()
-        role, prefix = _role_and_prefix(path.stem)
+        role, prefix = role_and_prefix(path.stem)
         parent = path.parent.relative_to(mod_dir).as_posix()
         if parent == ".":
             group_key = prefix
@@ -127,7 +182,7 @@ class TextureNameError(ValueError):
     """Raised when textures in one group cannot be given distinct ntc-cli names."""
 
 
-_UNSAFE_NAME_CHARS = set('/\\|:*?"<>')
+_UNSAFE_NAME_CHARS = set("/" + chr(92) + "|:*?" + chr(34) + "<>")
 
 
 def _name_is_safe(name: str) -> bool:
@@ -163,20 +218,12 @@ def write_ntc_cli_manifest(group: TextureGroup, out_path: Path) -> Path:
 
     fileName paths are relative to the manifest file location (NTC Manifest.md).
     """
-    preferred = [
-        "BaseColor",
-        "Normal",
-        "ORM",
-        "Roughness",
-        "Metallic",
-        "AO",
-        "Emissive",
-        "Opacity",
-        "Unknown",
-    ]
     ordered = sorted(
         group.textures,
-        key=lambda t: (preferred.index(t.role) if t.role in preferred else 99, t.relative),
+        key=lambda t: (
+            ROLE_PREFERRED_ORDER.index(t.role) if t.role in ROLE_PREFERRED_ORDER else 99,
+            t.relative,
+        ),
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     man_dir = out_path.parent.resolve()
@@ -200,7 +247,6 @@ def write_ntc_cli_manifest(group: TextureGroup, out_path: Path) -> Path:
             entry["channelSwizzle"] = "RGB"
             entry["semantics"] = {"Normal": "RGB"}
         elif t.role == "ORM":
-            # Packed Occlusion/Roughness/Metalness — label channels individually when possible
             entry["channelSwizzle"] = "RGB"
             entry["semantics"] = {"Occlusion": "R", "Roughness": "G", "Metalness": "B"}
         elif t.role in ROLE_SEMANTICS:
@@ -209,3 +255,4 @@ def write_ntc_cli_manifest(group: TextureGroup, out_path: Path) -> Path:
     doc = {"textures": textures_json}
     out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
     return out_path
+

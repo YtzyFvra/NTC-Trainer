@@ -10,6 +10,8 @@ from pathlib import Path
 from ntc_trainer import __version__
 from ntc_trainer.backends import BackendError, NtcCliBackend
 from ntc_trainer.backends.ntc_cli import DEFAULT_GRAPHICS_API, GRAPHICS_APIS
+from ntc_trainer.check import check_package
+from ntc_trainer.convert import ConversionError, materialize_group_for_backend
 from ntc_trainer.discover import (
     TextureNameError,
     assign_ntc_texture_names,
@@ -23,7 +25,13 @@ from ntc_trainer.vectors import ImageMatchError, make_numeric_vectors
 
 
 def _parse_describe_latent(raw: str) -> dict:
-    info: dict = {"grid_shape": None, "base_bits_per_pixel": None, "dimensions": None, "channels": None, "mips": None}
+    info: dict = {
+        "grid_shape": None,
+        "base_bits_per_pixel": None,
+        "dimensions": None,
+        "channels": None,
+        "mips": None,
+    }
     for line in (raw or "").splitlines():
         s = line.strip()
         if s.startswith("Dimensions:"):
@@ -47,10 +55,19 @@ def _parse_describe_latent(raw: str) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ntc-trainer",
-        description="Discover mod textures, compress with an external NTC backend, write a runtime NTC package.",
+        description=(
+            "One-click NTC package builder: discover and group textures under a mod "
+            "directory, convert DDS when needed, compress with an external NTC backend, "
+            "write a runtime package, and verify test vectors."
+        ),
     )
     p.add_argument("--mod-dir", required=True, type=Path, help="Mod root directory containing textures")
-    p.add_argument("--out-dir", required=True, type=Path, help="Output package directory")
+    p.add_argument(
+        "--out-dir",
+        required=True,
+        type=Path,
+        help="Output package directory (never write into the mod directory)",
+    )
     p.add_argument("--bits-per-pixel", type=float, default=5.0, help="Target bpp for ntc-cli (default 5)")
     p.add_argument("--ntc-cli", type=str, default=None, help="Path to ntc-cli (or set NTC_CLI)")
     p.add_argument(
@@ -69,6 +86,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print discovered groups as JSON and exit (no package write)",
     )
+    p.add_argument(
+        "--skip-check",
+        action="store_true",
+        help="Do not run the package checker after a successful write (default is to check)",
+    )
     return p
 
 
@@ -79,6 +101,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: mod dir not found: {mod_dir}", file=sys.stderr)
         return 2
 
+    out_dir: Path = args.out_dir
+    try:
+        if out_dir.resolve() == mod_dir.resolve() or mod_dir.resolve() in out_dir.resolve().parents:
+            print(
+                "error: --out-dir must not be the mod directory or inside it "
+                "(refusing to write into the mod tree)",
+                file=sys.stderr,
+            )
+            return 2
+    except OSError:
+        pass
+
+    print(f"discovering textures under {mod_dir} ...", file=sys.stderr)
     groups = discover_groups(mod_dir)
     if args.dry_run_discover:
         payload = {
@@ -106,7 +141,9 @@ def main(argv: list[str] | None = None) -> int:
         print("error: no textures found", file=sys.stderr)
         return 2
 
-    out_dir: Path = args.out_dir
+    n_tex = sum(len(g.textures) for g in groups)
+    print(f"found {len(groups)} group(s), {n_tex} texture(s)", file=sys.stderr)
+
     layout = package_layout(out_dir)
     layout.data_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / "_work"
@@ -133,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     group_entries = []
     test_vectors = []
 
-    for g in groups:
+    for gi, g in enumerate(groups, start=1):
+        print(f"[{gi}/{len(groups)}] group {g.name} ({len(g.textures)} texture(s))", file=sys.stderr)
         for t in g.textures:
             source_textures.append(
                 {
@@ -196,15 +234,22 @@ def main(argv: list[str] | None = None) -> int:
                 "is_packaging_test_only": True,
             }
         else:
+            group_work = work_dir / g.name
+            group_work.mkdir(parents=True, exist_ok=True)
+            try:
+                backend_group = materialize_group_for_backend(g, group_work)
+            except ConversionError as e:
+                print(f"error: conversion failed for group {g.name}: {e}", file=sys.stderr)
+                return 8
             man_path = work_dir / f"{g.name}.manifest.json"
-            write_ntc_cli_manifest(g, man_path)
+            write_ntc_cli_manifest(backend_group, man_path)
             ntc_path = layout.data_dir / f"{g.name}.ntc"
             try:
                 result = backend.compress_group(
                     manifest_path=man_path,
                     output_ntc=ntc_path,
                     bits_per_pixel=float(args.bits_per_pixel),
-                    work_dir=work_dir / g.name,
+                    work_dir=group_work,
                 )
             except BackendError as e:
                 print(f"error: compression failed for group {g.name}: {e}", file=sys.stderr)
@@ -235,12 +280,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             # Numeric test vectors: decompress the payload and record fixed texels.
-            dec_dir = work_dir / g.name / "decompressed"
+            dec_dir = group_work / "decompressed"
             try:
                 backend.decompress_to_images(
                     ntc_path=ntc_path,
                     output_dir=dec_dir,
-                    work_dir=work_dir / g.name,
+                    work_dir=group_work,
                 )
                 images = sorted(p for p in dec_dir.iterdir() if p.is_file() and p.suffix.lower() == ".bmp")
                 numeric = make_numeric_vectors(
@@ -285,6 +330,40 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  packaging_test_only: {doc['packaging_test_only']}")
     print(f"  numeric test vectors: {sum(1 for v in test_vectors if v.get('kind') == 'decompressed_texel')}")
     print(f"  manifest: {layout.manifest}")
+
+    if args.skip_check or args.packaging_test_only:
+        if args.packaging_test_only and not args.skip_check:
+            # Still verify hashes for packaging-test packages.
+            print("checking package ...")
+            passed, failed, messages = check_package(
+                layout.root,
+                mod_dir,
+                ntc_cli=args.ntc_cli,
+                graphics_api=args.graphics_api,
+            )
+            for m in messages:
+                print(m)
+            print(f"check: passed={passed} failed={failed}")
+            return 0 if failed == 0 else 9
+        return 0
+
+    print("checking package ...")
+    passed, failed, messages = check_package(
+        layout.root,
+        mod_dir,
+        ntc_cli=args.ntc_cli,
+        graphics_api=args.graphics_api,
+    )
+    for m in messages:
+        print(m)
+    print(f"check: passed={passed} failed={failed}")
+    if failed:
+        print(
+            "error: package check failed after write; see messages above",
+            file=sys.stderr,
+        )
+        return 9
+    print("one-click pack+check succeeded")
     return 0
 
 
