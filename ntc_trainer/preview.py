@@ -510,7 +510,8 @@ def run_preview(argv: list[str] | None = None) -> int:
     if panel_opts.get("k_pixels_per_batch") is None:
         panel_opts["k_pixels_per_batch"] = 64
     if panel_opts.get("training_steps") is None:
-        panel_opts["training_steps"] = 128
+        # Match the ntc-cli default. A short panel default made Apply overwrite a fully trained package.
+        panel_opts["training_steps"] = 100000
 
     session_path = _build_session(
         group=group,

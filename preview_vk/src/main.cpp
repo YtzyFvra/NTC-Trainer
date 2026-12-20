@@ -56,7 +56,7 @@ struct Session {
   bool has_learning_rate = false;
   double residual_amp = 8.0;
   int k_pixels_per_batch = 64;
-  int training_steps = 128;
+  int training_steps = 100000;
   double bits_per_pixel = 5.0;
   double network_learning_rate = 0.0;
   bool has_network_lr = false;
@@ -1285,7 +1285,7 @@ static Session load_session(const std::string& path) {
   s.step = int(json_get_number(json, "step", 0));
   s.residual_amp = json_get_number(json, "residual_amp", 8.0);
   s.k_pixels_per_batch = int(json_get_number(json, "k_pixels_per_batch", 64));
-  s.training_steps = int(json_get_number(json, "training_steps", 128));
+  s.training_steps = int(json_get_number(json, "training_steps", 100000));
   s.bits_per_pixel = json_get_number(json, "bits_per_pixel", 5.0);
   s.training = json_get_bool(json, "training", false);
   // learning rates optional
