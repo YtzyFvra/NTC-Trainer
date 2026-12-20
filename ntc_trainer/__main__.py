@@ -1,4 +1,3 @@
-from ntc_trainer.cli import main
+from ntc_trainer.cli import dispatch
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+raise SystemExit(dispatch())

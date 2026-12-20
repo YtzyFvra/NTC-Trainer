@@ -19,6 +19,11 @@ from ntc_trainer.discover import (
     write_ntc_cli_manifest,
 )
 from ntc_trainer.images import ImageReadError
+from ntc_trainer.options import (
+    OptionError,
+    add_compress_arguments,
+    compress_options_from_args,
+)
 from ntc_trainer.package import new_manifest_skeleton, package_layout, write_manifest
 from ntc_trainer.paths import find_absolute_paths, portable_command
 from ntc_trainer.vectors import ImageMatchError, make_numeric_vectors
@@ -68,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Output package directory (never write into the mod directory)",
     )
-    p.add_argument("--bits-per-pixel", type=float, default=5.0, help="Target bpp for ntc-cli (default 5)")
+    add_compress_arguments(p)
     p.add_argument("--ntc-cli", type=str, default=None, help="Path to ntc-cli (or set NTC_CLI)")
     p.add_argument(
         "--graphics-api",
@@ -91,11 +96,70 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not run the package checker after a successful write (default is to check)",
     )
+    p.add_argument(
+        "--preview",
+        action="store_true",
+        help=(
+            "After a successful pack, open the NTC-Trainer three-pane material preview "
+            "(Reference / Decompressed / Residual)."
+        ),
+    )
+    p.add_argument("--preview-group", type=str, default=None, help="With --preview, group name to show")
+    p.add_argument("--preview-texture", type=str, default=None, help="With --preview, texture path or role")
+    p.add_argument("--preview-screenshot", type=Path, default=None, help="With --preview, PrintWindow PNG path")
+    p.add_argument("--preview-auto-close-ms", type=int, default=None, help="With --preview, auto-close delay")
     return p
+
+
+
+def _maybe_open_preview(args, *, package_dir: Path, mod_dir: Path) -> None:
+    if not getattr(args, "preview", False):
+        return
+    from ntc_trainer.preview import run_preview
+
+    preview_argv = [
+        "--package",
+        str(package_dir),
+        "--mod-dir",
+        str(mod_dir),
+        "--graphics-api",
+        str(args.graphics_api),
+        "--bits-per-pixel",
+        str(args.bits_per_pixel),
+    ]
+    if args.ntc_cli:
+        preview_argv.extend(["--ntc-cli", str(args.ntc_cli)])
+    if args.preview_group:
+        preview_argv.extend(["--group", str(args.preview_group)])
+    if args.preview_texture:
+        preview_argv.extend(["--texture", str(args.preview_texture)])
+    if args.preview_screenshot:
+        preview_argv.extend(["--screenshot", str(args.preview_screenshot)])
+    if args.preview_auto_close_ms is not None:
+        preview_argv.extend(["--auto-close-ms", str(args.preview_auto_close_ms)])
+    if getattr(args, "k_pixels_per_batch", None) is not None:
+        preview_argv.extend(["--k-pixels-per-batch", str(args.k_pixels_per_batch)])
+    if getattr(args, "training_steps", None) is not None:
+        preview_argv.extend(["--training-steps", str(args.training_steps)])
+    if getattr(args, "grid_size_scale", None) is not None:
+        preview_argv.extend(["--grid-size-scale", str(args.grid_size_scale)])
+    if getattr(args, "num_features", None) is not None:
+        preview_argv.extend(["--num-features", str(args.num_features)])
+    if getattr(args, "network_learning_rate", None) is not None:
+        preview_argv.extend(["--network-learning-rate", str(args.network_learning_rate)])
+    print("opening NTC-Trainer material preview ...", file=sys.stderr)
+    rc = run_preview(preview_argv)
+    if rc != 0:
+        print(f"warning: preview exited with code {rc}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        compress_opts = compress_options_from_args(args)
+    except OptionError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     mod_dir: Path = args.mod_dir
     if not mod_dir.is_dir():
         print(f"error: mod dir not found: {mod_dir}", file=sys.stderr)
@@ -248,8 +312,9 @@ def main(argv: list[str] | None = None) -> int:
                 result = backend.compress_group(
                     manifest_path=man_path,
                     output_ntc=ntc_path,
-                    bits_per_pixel=float(args.bits_per_pixel),
+                    bits_per_pixel=float(compress_opts.bits_per_pixel),
                     work_dir=group_work,
+                    compress_options=compress_opts,
                 )
             except BackendError as e:
                 print(f"error: compression failed for group {g.name}: {e}", file=sys.stderr)
@@ -260,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
                 "backend_command": portable_command(result.command, layout.root, result.backend_name),
                 "graphics_api": backend.graphics_api,
                 "bits_per_pixel": result.bits_per_pixel,
+                "options": compress_opts.as_public_dict(),
                 "is_real_compression": True,
                 "is_packaging_test_only": False,
                 "describe": {
@@ -345,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(m)
             print(f"check: passed={passed} failed={failed}")
             return 0 if failed == 0 else 9
+        if args.skip_check and not args.packaging_test_only:
+            _maybe_open_preview(args, package_dir=layout.root, mod_dir=mod_dir)
         return 0
 
     print("checking package ...")
@@ -364,8 +432,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 9
     print("one-click pack+check succeeded")
+    _maybe_open_preview(args, package_dir=layout.root, mod_dir=mod_dir)
     return 0
 
 
+def dispatch(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "preview":
+        from ntc_trainer.preview import main as preview_main
+
+        return preview_main(argv[1:])
+    return main(argv)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(dispatch())

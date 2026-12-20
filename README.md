@@ -102,6 +102,42 @@ The generated `manifest.json` contains no machine-specific absolute paths: the m
 
 Each texture gets a unique `ntc_texture_name` based on its source file name, so two textures with the same role in one group stay distinguishable in the decompressed output.
 
+## Training controls (VRAM / batch)
+
+These flags are forwarded to external `ntc-cli` when set. Omit them to keep the tool defaults.
+
+| Flag | ntc-cli option | Meaning |
+|------|----------------|---------|
+| `--k-pixels-per-batch` | `--kPixelsPerBatch` | Kilopixels per training step on the GPU path. Larger values use more video memory; lower this if compression runs out of VRAM. |
+| `--training-steps` | `--trainingSteps` | Total training steps |
+| `--steps-per-iteration` | `--stepsPerIteration` | Steps between progress reports |
+| `--grid-size-scale` | `--gridSizeScale` | Latent grid scale (omit for automatic search) |
+| `--num-features` | `--numFeatures` | Latent feature count (omit for automatic search) |
+| `--grid-learning-rate` | `--gridLearningRate` | Feature-grid learning rate |
+| `--network-learning-rate` | `--networkLearningRate` | MLP learning rate |
+| `--adapter` | `--adapter` | Graphics adapter index |
+
+Invalid or unreasonably large values fail with a clear error before compression starts.
+
+## Material preview
+
+Open a three-pane preview (Reference / Decompressed / Residual) with a Settings panel:
+
+```bat
+set NTC_CLI=C:\path\to\ntc-cli.exe
+python -m ntc_trainer preview --package OUT_DIR --mod-dir MOD_DIR
+```
+
+Optional: `--group`, `--texture`, `--residual-amp`, `--screenshot PATH`, `--auto-close-ms N`.
+
+Or pack and then preview:
+
+```bat
+python -m ntc_trainer --mod-dir MOD_DIR --out-dir OUT_DIR --preview
+```
+
+The window title is `NTC-Trainer — Material Preview — <group> / <texture>`. Decompression uses Vulkan by default (`--graphics-api vulkan`). The Settings panel shows current/min loss, step, learning rate, residual amplification, and the batch / training controls above.
+
 ## Tests (no GPU required for most)
 
 ```bat

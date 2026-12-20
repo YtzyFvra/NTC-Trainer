@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ntc_trainer.backends.base import BackendError, CompressionResult
+from ntc_trainer.options import CompressOptions
 
 # Graphics API passed to ntc-cli. Selected explicitly, never guessed from the executable path.
 GRAPHICS_APIS = ("vulkan", "dx12")
@@ -97,6 +98,7 @@ class NtcCliBackend:
         output_ntc: Path,
         bits_per_pixel: float,
         work_dir: Path,
+        compress_options: CompressOptions | None = None,
     ) -> CompressionResult:
         exe = self._require("compression")
         # ntc-cli runs with cwd=work_dir, so relative paths from the caller would miss.
@@ -105,13 +107,34 @@ class NtcCliBackend:
         work_dir = work_dir.resolve()
         work_dir.mkdir(parents=True, exist_ok=True)
         output_ntc.parent.mkdir(parents=True, exist_ok=True)
+        opts = compress_options or CompressOptions(bits_per_pixel=float(bits_per_pixel))
+        # Prefer the explicit bits_per_pixel argument for backward compatibility.
+        if compress_options is None:
+            opts = CompressOptions(bits_per_pixel=float(bits_per_pixel))
+        else:
+            opts = CompressOptions(
+                bits_per_pixel=float(bits_per_pixel),
+                k_pixels_per_batch=compress_options.k_pixels_per_batch,
+                training_steps=compress_options.training_steps,
+                steps_per_iteration=compress_options.steps_per_iteration,
+                grid_size_scale=compress_options.grid_size_scale,
+                num_features=compress_options.num_features,
+                grid_learning_rate=compress_options.grid_learning_rate,
+                network_learning_rate=compress_options.network_learning_rate,
+                adapter=compress_options.adapter,
+            )
+        try:
+            extra = opts.to_cli_args()
+        except Exception as e:
+            raise BackendError(f"invalid compress options: {e}") from e
         cmd = [
             str(exe),
             f"--loadManifest={manifest_path}",
             "--compress",
-            f"--bitsPerPixel={bits_per_pixel}",
+            f"--bitsPerPixel={float(bits_per_pixel)}",
             "--generateMips",
             f"--saveCompressed={output_ntc}",
+            *extra,
             *graphics_api_args(self.graphics_api),
         ]
         proc = _run(cmd, work_dir)
@@ -124,11 +147,12 @@ class NtcCliBackend:
                 f"stderr:\n{proc.stderr[-4000:]}"
             )
         describe = self._describe(output_ntc, work_dir)
+        describe["train_stdout"] = proc.stdout
         return CompressionResult(
             ntc_path=output_ntc,
             backend_name=self.name,
             command=cmd,
-            bits_per_pixel=bits_per_pixel,
+            bits_per_pixel=float(bits_per_pixel),
             describe=describe,
             is_real_compression=True,
         )
