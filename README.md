@@ -7,13 +7,28 @@ This repository covers the package format and the training/export step.
 ## Requirements
 
 - Python 3.10+ (standard library only; no required third-party packages)
-- For **real compression**: an installed NVIDIA NTC command-line tool `ntc-cli`. Do not copy the SDK into this repository.
+- For **real compression** and for **checking numeric test vectors**: an installed NVIDIA NTC command-line tool `ntc-cli`. Do not copy the SDK into this repository.
   - Set the path with the environment variable `NTC_CLI` or the `--ntc-cli` option, or put `ntc-cli` on `PATH`.
 
 ## One command
 
 ```bat
 python -m ntc_trainer --mod-dir "D:\Mods\MyMod" --out-dir "D:\Out\MyMod-ntc" --bits-per-pixel 5
+```
+
+After compression, each group payload is decompressed again with `ntc-cli` and numeric test vectors are recorded for fixed texels. If decompression fails, the command exits with a non-zero code and does not write the manifest.
+
+### Graphics API
+
+The graphics API is chosen explicitly with `--graphics-api`:
+
+- `vulkan` (default): passes `--vk` to `ntc-cli`.
+- `dx12`: passes `--dx12` to `ntc-cli`.
+
+The API is never guessed from the path of the executable, and DX12 is never selected silently. The chosen API is recorded per group as `compression.graphics_api`.
+
+```bat
+python -m ntc_trainer --mod-dir "D:\Mods\MyMod" --out-dir "D:\Out\MyMod-ntc" --ntc-cli "C:\Tools\ntc\ntc-cli.exe" --graphics-api vulkan
 ```
 
 Discovery only (does not write a package):
@@ -33,6 +48,14 @@ Check a package:
 ```bat
 python -m ntc_trainer.check .\out-packaging-test --mod-dir .\tests\fixtures\synthetic_mod
 ```
+
+Check a real compressed package, including numeric test vectors (needs `ntc-cli`):
+
+```bat
+python -m ntc_trainer.check "D:\Out\MyMod-ntc" --mod-dir "D:\Mods\MyMod" --ntc-cli "C:\Tools\ntc\ntc-cli.exe"
+```
+
+The checker verifies the source content hashes and, for `decompressed_texel` vectors, decompresses each `.ntc` payload again and compares the sampled texels with the recorded values within `atol`/`rtol`. If a package has numeric vectors and `ntc-cli` is not available, the check **fails**. A real compressed group without numeric vectors also fails.
 
 ## Texture grouping (first version)
 
@@ -54,7 +77,8 @@ Training/compression is a **replaceable backend**. The first version includes an
 
 - If the backend is unavailable, the command **fails** with a non-zero exit code.
 - It **never** writes a fake result as a real compressed package.
-- On success, the manifest records `backend`, the full command line, and `bits_per_pixel`.
+- It **never** records fake decompressed values.
+- On success, the manifest records `backend`, the full command line, `graphics_api`, and `bits_per_pixel`.
 
 ## Tests (no GPU required)
 
@@ -62,7 +86,7 @@ Training/compression is a **replaceable backend**. The first version includes an
 python -m unittest discover -s tests -v
 ```
 
-Tests use the synthetic textures under `tests/fixtures/synthetic_mod`. They do not include game or mod assets.
+Tests use the synthetic textures under `tests/fixtures/synthetic_mod`. They do not include game or mod assets. Real compression and numeric-vector checks need a GPU and an external `ntc-cli`.
 
 ## License
 

@@ -21,7 +21,7 @@ The `kind` field is fixed to `"ntc"`, and shares the same manifest approach as a
 | `source_textures[]` | Source textures being replaced: relative path, role, color space, `sha256` |
 | `groups[]` | Grouped by material; each group may correspond to one `.ntc` |
 | `io` | Input and output meaning (UV/latent -> reconstructed channels) |
-| `test_vectors[]` | Vectors the checker can recompute (in this version, mainly content hashes) |
+| `test_vectors[]` | Vectors the checker can recompute: source content hashes and, for real compression, decompressed texels |
 
 ### groups[] fields
 
@@ -32,15 +32,58 @@ The `kind` field is fixed to `"ntc"`, and shares the same manifest approach as a
 - `network`: decode-network description (the weights are inside the `.ntc`)
 - `compression`:
   - `backend` / `backend_command`
+  - `graphics_api`: `vulkan` or `dx12`, the API explicitly passed to `ntc-cli`
   - `bits_per_pixel`
   - `is_real_compression`
   - `is_packaging_test_only`
 
 ## Test vectors
 
-In this version, `test_vectors` mainly use `kind=content_hash`: the checker recomputes SHA-256 of the source files and compares it with the manifest. The tolerance fields `atol`/`rtol` do not apply to hashes and are recorded as 0.
+### `kind = content_hash`
+
+The checker recomputes SHA-256 of the source files and compares it with the manifest. The tolerance fields `atol`/`rtol` do not apply to hashes and are recorded as 0.
+
+### `kind = decompressed_texel`
+
+Written for every group after real compression. The tool decompresses the group payload with the external `ntc-cli`:
+
+```text
+ntc-cli --loadCompressed=<group>.ntc --decompress --saveImages=<dir> --bcFormat=none --imageFormat=bmp --vk
+```
+
+(`--dx12` instead of `--vk` when `--graphics-api dx12` was selected.) `--bcFormat=none` saves the neural reconstruction without a second BCn encoding step.
+
+For each texture in the group, fixed texels of mip level 0 are sampled at these positions, given as fractions of `(width - 1, height - 1)`: `(0, 0)`, `(1, 0)`, `(0, 1)`, `(1, 1)`, `(0.5, 0.5)`, `(0.25, 0.75)`. Duplicate positions on very small textures are dropped.
+
+| Field | Meaning |
+|------|------|
+| `name` | `decompressed:<group>:<texture path>:<x>,<y>` |
+| `group` | Group name |
+| `package_file` | Payload to decompress, relative to the package root |
+| `texture` | Source texture path, identifies which decompressed image to read |
+| `texture_role` | Role used as the decompressed image name |
+| `mip` | Always `0` |
+| `x`, `y` | Texel coordinates, origin at the top-left |
+| `width`, `height` | Decompressed image size |
+| `channels` | Channel names of `expected`, for example `["R", "G", "B"]`; `A` is included only if alpha is not 255 everywhere |
+| `expected` | Decompressed 8-bit channel values, integers 0..255 |
+| `value_encoding` | `"unorm8"` |
+| `decompression` | Backend, graphics API, BCn format and image format used to produce the values |
+| `atol` | Absolute tolerance in 8-bit levels (default `2`) |
+| `rtol` | Relative tolerance (default `0`) |
+
+The checker decompresses the payload again into a temporary directory, reads the same texel, and passes the vector when every channel satisfies `abs(actual - expected) <= atol + rtol * abs(expected)`.
+
+Failure cases:
+
+- `ntc-cli` cannot be found: every numeric vector of that payload fails.
+- Decompression fails or the payload is missing: the numeric vectors fail.
+- A group with `is_real_compression = true` has no `decompressed_texel` vectors: the check fails.
+
+Packaging-test packages (`packaging_test_only = true`) contain only content-hash vectors and need no decompression tool.
 
 ## Prohibited
 
 - Do not write a fake `.ntc` when the backend is unavailable.
+- Do not record fake decompressed values when decompression is unavailable.
 - Do not put NVIDIA RTXNTC SDK source or binaries in this repository; call only an installed `ntc-cli`.

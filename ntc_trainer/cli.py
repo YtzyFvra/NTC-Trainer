@@ -8,9 +8,12 @@ import sys
 from pathlib import Path
 
 from ntc_trainer import __version__
-from ntc_trainer.backends import BackendError, NtcCliBackend, find_ntc_cli
+from ntc_trainer.backends import BackendError, NtcCliBackend
+from ntc_trainer.backends.ntc_cli import DEFAULT_GRAPHICS_API, GRAPHICS_APIS
 from ntc_trainer.discover import discover_groups, write_ntc_cli_manifest
+from ntc_trainer.images import ImageReadError
 from ntc_trainer.package import new_manifest_skeleton, package_layout, write_manifest
+from ntc_trainer.vectors import make_numeric_vectors
 
 
 def _parse_describe_latent(raw: str) -> dict:
@@ -43,7 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mod-dir", required=True, type=Path, help="Mod root directory containing textures")
     p.add_argument("--out-dir", required=True, type=Path, help="Output package directory")
     p.add_argument("--bits-per-pixel", type=float, default=5.0, help="Target bpp for ntc-cli (default 5)")
-    p.add_argument("--ntc-cli", type=str, default=None, help="Path to ntc-cli.exe (or set NTC_CLI)")
+    p.add_argument("--ntc-cli", type=str, default=None, help="Path to ntc-cli (or set NTC_CLI)")
+    p.add_argument(
+        "--graphics-api",
+        choices=GRAPHICS_APIS,
+        default=DEFAULT_GRAPHICS_API,
+        help="Graphics API passed to ntc-cli: vulkan (default, passes --vk) or dx12 (passes --dx12)",
+    )
     p.add_argument(
         "--packaging-test-only",
         action="store_true",
@@ -102,9 +111,9 @@ def main(argv: list[str] | None = None) -> int:
     doc["mod_dir"] = str(mod_dir.resolve())
 
     if args.ntc_cli:
-        backend = NtcCliBackend(Path(args.ntc_cli), auto_find=False)
+        backend = NtcCliBackend(Path(args.ntc_cli), auto_find=False, graphics_api=args.graphics_api)
     else:
-        backend = NtcCliBackend(auto_find=True)
+        backend = NtcCliBackend(auto_find=True, graphics_api=args.graphics_api)
     if not args.packaging_test_only and not backend.available():
         print(
             "error: NTC compression backend unavailable. "
@@ -187,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
             entry["compression"] = {
                 "backend": result.backend_name,
                 "backend_command": result.command,
+                "graphics_api": backend.graphics_api,
                 "bits_per_pixel": result.bits_per_pixel,
                 "is_real_compression": True,
                 "is_packaging_test_only": False,
@@ -207,6 +217,37 @@ def main(argv: list[str] | None = None) -> int:
                 f"See data/{g.name}.describe.txt for full ntc-cli --describe output."
             )
 
+            # Numeric test vectors: decompress the payload and record fixed texels.
+            dec_dir = work_dir / g.name / "decompressed"
+            try:
+                backend.decompress_to_images(
+                    ntc_path=ntc_path,
+                    output_dir=dec_dir,
+                    work_dir=work_dir / g.name,
+                )
+                images = sorted(p for p in dec_dir.iterdir() if p.is_file() and p.suffix.lower() == ".bmp")
+                numeric = make_numeric_vectors(
+                    group_name=g.name,
+                    package_file=entry["package_file"],
+                    textures=entry["textures"],
+                    images=images,
+                    graphics_api=backend.graphics_api,
+                )
+            except (BackendError, ImageReadError, FileNotFoundError, OSError) as e:
+                print(
+                    f"error: could not build numeric test vectors for group {g.name}: {e}\n"
+                    "The package manifest was not written. Refusing to record fake decompressed values.",
+                    file=sys.stderr,
+                )
+                return 5
+            if not numeric:
+                print(
+                    f"error: no numeric test vectors produced for group {g.name}; manifest not written",
+                    file=sys.stderr,
+                )
+                return 5
+            test_vectors.extend(numeric)
+
         group_entries.append(entry)
 
     doc["source_textures"] = source_textures
@@ -217,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote package: {layout.root}")
     print(f"  groups: {len(group_entries)}")
     print(f"  packaging_test_only: {doc['packaging_test_only']}")
+    print(f"  numeric test vectors: {sum(1 for v in test_vectors if v.get('kind') == 'decompressed_texel')}")
     print(f"  manifest: {layout.manifest}")
     return 0
 

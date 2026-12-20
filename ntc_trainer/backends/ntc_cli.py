@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -10,6 +9,25 @@ from pathlib import Path
 from typing import Any
 
 from ntc_trainer.backends.base import BackendError, CompressionResult
+
+# Graphics API passed to ntc-cli. Selected explicitly, never guessed from the executable path.
+GRAPHICS_APIS = ("vulkan", "dx12")
+DEFAULT_GRAPHICS_API = "vulkan"
+
+_GRAPHICS_API_ARGS = {
+    "vulkan": ["--vk"],
+    "dx12": ["--dx12"],
+}
+
+
+def graphics_api_args(graphics_api: str) -> list[str]:
+    try:
+        return list(_GRAPHICS_API_ARGS[graphics_api])
+    except KeyError:
+        raise BackendError(
+            f"unknown graphics API {graphics_api!r}; expected one of {', '.join(GRAPHICS_APIS)}"
+        ) from None
+
 
 def find_ntc_cli(explicit: str | None = None) -> Path | None:
     if explicit:
@@ -26,11 +44,33 @@ def find_ntc_cli(explicit: str | None = None) -> Path | None:
     return None
 
 
+def _run(cmd: list[str], work_dir: Path) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as e:
+        raise BackendError(f"could not start ntc-cli: {e}\ncommand: {' '.join(cmd)}") from e
+
+
 class NtcCliBackend:
     name = "ntc-cli"
 
-    def __init__(self, exe: Path | None = None, *, auto_find: bool = True):
+    def __init__(
+        self,
+        exe: Path | None = None,
+        *,
+        auto_find: bool = True,
+        graphics_api: str = DEFAULT_GRAPHICS_API,
+    ):
         """If auto_find is False, do not search the machine when exe is missing."""
+        graphics_api_args(graphics_api)
+        self.graphics_api = graphics_api
         if exe is not None:
             self.exe = exe if exe.is_file() else None
         elif auto_find:
@@ -41,6 +81,15 @@ class NtcCliBackend:
     def available(self) -> bool:
         return self.exe is not None and self.exe.is_file()
 
+    def _require(self, action: str) -> Path:
+        if not self.available():
+            raise BackendError(
+                f"ntc-cli backend unavailable for {action}. Install NVIDIA NTC tools separately and set "
+                "NTC_CLI to ntc-cli, or pass --ntc-cli. Refusing to write or check fake data."
+            )
+        assert self.exe is not None
+        return self.exe
+
     def compress_group(
         self,
         *,
@@ -49,46 +98,23 @@ class NtcCliBackend:
         bits_per_pixel: float,
         work_dir: Path,
     ) -> CompressionResult:
-        if not self.available():
-            raise BackendError(
-                "ntc-cli backend unavailable. Install NVIDIA NTC tools separately and set "
-                "NTC_CLI to ntc-cli.exe, or pass --ntc-cli. Refusing to write a fake .ntc."
-            )
-        assert self.exe is not None
+        exe = self._require("compression")
         # ntc-cli runs with cwd=work_dir, so relative paths from the caller would miss.
         manifest_path = manifest_path.resolve()
         output_ntc = output_ntc.resolve()
         work_dir = work_dir.resolve()
         work_dir.mkdir(parents=True, exist_ok=True)
         output_ntc.parent.mkdir(parents=True, exist_ok=True)
-        if "windows-x64-vk" in str(self.exe).lower():
-            cmd = [
-                str(self.exe),
-                f"--loadManifest={manifest_path}",
-                "--compress",
-                f"--bitsPerPixel={bits_per_pixel}",
-                "--generateMips",
-                f"--saveCompressed={output_ntc}",
-            ]
-        else:
-            cmd = [
-                str(self.exe),
-                f"--loadManifest={manifest_path}",
-                "--compress",
-                f"--bitsPerPixel={bits_per_pixel}",
-                "--generateMips",
-                f"--saveCompressed={output_ntc}",
-                "--dx12",
-                "--adapter=0",
-            ]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(work_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        cmd = [
+            str(exe),
+            f"--loadManifest={manifest_path}",
+            "--compress",
+            f"--bitsPerPixel={bits_per_pixel}",
+            "--generateMips",
+            f"--saveCompressed={output_ntc}",
+            *graphics_api_args(self.graphics_api),
+        ]
+        proc = _run(cmd, work_dir)
         if proc.returncode != 0 or not output_ntc.is_file():
             raise BackendError(
                 "ntc-cli compression failed (refusing fake output).\n"
@@ -107,17 +133,50 @@ class NtcCliBackend:
             is_real_compression=True,
         )
 
+    def decompress_to_images(
+        self,
+        *,
+        ntc_path: Path,
+        output_dir: Path,
+        work_dir: Path,
+    ) -> tuple[list[str], list[Path]]:
+        """Decompress mip 0 of a .ntc into 8-bit BMP files (no BCn re-encoding).
+
+        Returns the command and the list of written image files.
+        """
+        exe = self._require("decompression")
+        ntc_path = ntc_path.resolve()
+        output_dir = output_dir.resolve()
+        work_dir = work_dir.resolve()
+        if not ntc_path.is_file():
+            raise BackendError(f"compressed payload not found: {ntc_path}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(exe),
+            f"--loadCompressed={ntc_path}",
+            "--decompress",
+            f"--saveImages={output_dir}",
+            "--bcFormat=none",
+            "--imageFormat=bmp",
+            *graphics_api_args(self.graphics_api),
+        ]
+        proc = _run(cmd, work_dir)
+        images = sorted(p for p in output_dir.iterdir() if p.is_file() and p.suffix.lower() == ".bmp")
+        if proc.returncode != 0 or not images:
+            raise BackendError(
+                "ntc-cli decompression failed (refusing fake values).\n"
+                f"command: {' '.join(cmd)}\n"
+                f"exit: {proc.returncode}\n"
+                f"stdout:\n{proc.stdout[-4000:]}\n"
+                f"stderr:\n{proc.stderr[-4000:]}"
+            )
+        return cmd, images
+
     def _describe(self, ntc_path: Path, work_dir: Path) -> dict[str, Any]:
         assert self.exe is not None
         cmd = [str(self.exe), f"--loadCompressed={ntc_path}", "--describe"]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(work_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        proc = _run(cmd, work_dir)
         text = (proc.stdout or "") + "\n" + (proc.stderr or "")
         info: dict[str, Any] = {"raw": text.strip(), "command": cmd, "exit": proc.returncode}
         for line in text.splitlines():
