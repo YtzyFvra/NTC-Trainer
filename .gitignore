@@ -11,3 +11,5 @@ runs/
 *.ntc
 .DS_Store
 tests/_last_unittest.txt
+# preview_vk build intermediates
+preview_vk/build/

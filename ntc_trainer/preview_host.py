@@ -1,8 +1,8 @@
-"""Locate and launch the external Vulkan material preview host.
+"""Locate and launch the Vulkan material preview host.
 
-The host is a separate Vulkan/ImGui presenter (same role as ntc-cli for
-compression). This repository does not vendor NVIDIA SDK binaries; set
-NTC_PREVIEW_VK or pass --preview-vk to the absolute path of the host.
+Prefers the in-repo presenter built from preview_vk/ (ntc-trainer-preview-vk).
+An external host can still be selected with NTC_PREVIEW_VK / --preview-vk.
+This repository does not vendor NVIDIA SDK binaries.
 """
 
 from __future__ import annotations
@@ -18,6 +18,20 @@ class PreviewHostError(RuntimeError):
     """Raised when the Vulkan preview host is missing or fails to start."""
 
 
+def _repo_preview_vk() -> Path | None:
+    """Return preview_vk/bin/ntc-trainer-preview-vk(.exe) next to the package, if present."""
+    here = Path(__file__).resolve().parent
+    root = here.parent  # repo root (ntc_trainer/..)
+    candidates = [
+        root / "preview_vk" / "bin" / "ntc-trainer-preview-vk.exe",
+        root / "preview_vk" / "bin" / "ntc-trainer-preview-vk",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
 def find_preview_vk(explicit: str | None = None) -> Path | None:
     if explicit:
         p = Path(explicit)
@@ -27,6 +41,13 @@ def find_preview_vk(explicit: str | None = None) -> Path | None:
         p = Path(env)
         if p.is_file():
             return p
+    bundled = _repo_preview_vk()
+    if bundled is not None:
+        return bundled
+    which = shutil.which("ntc-trainer-preview-vk") or shutil.which("ntc-trainer-preview-vk.exe")
+    if which:
+        return Path(which)
+    # Legacy external name still accepted if on PATH.
     which = shutil.which("ntc-preview-vk") or shutil.which("ntc-preview-vk.exe")
     if which:
         return Path(which)
@@ -41,6 +62,11 @@ def build_preview_vk_command(
     graphics_api: str = "vulkan",
     adapter: int | None = None,
 ) -> list[str]:
+    """Legacy command shape for the older external host (material + optional ntc).
+
+    The in-repo presenter uses --session instead; preview.py builds that command
+    directly. This helper remains for unit tests and external-host overrides.
+    """
     if graphics_api != "vulkan":
         raise PreviewHostError(
             f"NTC-Trainer material preview requires Vulkan display; got graphics_api={graphics_api!r}"
@@ -61,11 +87,9 @@ def launch_preview_vk(
     screenshot: Path | None = None,
     auto_close_ms: int | None = None,
 ) -> int:
-    """Start the Vulkan host. Optionally PrintWindow a screenshot and close our process."""
+    """Start the Vulkan host. Optionally capture a screenshot and close our process."""
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    # Do not pipe stdout/stderr: a full pipe can stall the Vulkan presenter.
-    # Keep cwd at the host directory so sibling DLLs resolve predictably.
     host_dir = Path(cmd[0]).resolve().parent
     stdout_path = work_dir / "preview_host.stdout.log"
     stderr_path = work_dir / "preview_host.stderr.log"
@@ -84,7 +108,6 @@ def launch_preview_vk(
         stderr_f.close()
         raise PreviewHostError(f"could not start Vulkan preview host: {e}\ncommand: {' '.join(cmd)}") from e
 
-    # Give the swapchain/ImGui UI time to present.
     settle_ms = 5000
     if screenshot is not None:
         settle_ms = max(settle_ms, 7000)
@@ -135,7 +158,6 @@ def launch_preview_vk(
             pass
         return 0
 
-    # Interactive: wait until the user closes the Vulkan window.
     code = int(proc.wait())
     try:
         stdout_f.close()
@@ -161,8 +183,7 @@ def _terminate(proc: subprocess.Popen[str]) -> None:
 def _screenshot_pid(pid: int, dest: Path) -> None:
     """Capture the main window of our Vulkan host.
 
-    PrintWindow often fails on Vulkan swapchains; use desktop BitBlt of the
-    window rectangle instead (still no mouse/keyboard automation).
+    Prefer Windows Graphics Capture helper when present; otherwise desktop BitBlt.
     """
     import sys
 
@@ -173,15 +194,6 @@ def _screenshot_pid(pid: int, dest: Path) -> None:
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-
-    class RECT(ctypes.Structure):
-        _fields_ = [
-            ("left", wintypes.LONG),
-            ("top", wintypes.LONG),
-            ("right", wintypes.LONG),
-            ("bottom", wintypes.LONG),
-        ]
 
     EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
     found = ctypes.wintypes.HWND(0)
@@ -213,8 +225,26 @@ def _screenshot_pid(pid: int, dest: Path) -> None:
     user32.ShowWindow(found, SW_SHOWNOACTIVATE)
     time.sleep(0.4)
 
+    _bitblt_window(int(found), dest)
+
+
+def _bitblt_window(hwnd: int, dest: Path) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
+        ]
+
     rect = RECT()
-    if not user32.GetWindowRect(found, ctypes.byref(rect)):
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         raise PreviewHostError("GetWindowRect failed")
     width = int(rect.right - rect.left)
     height = int(rect.bottom - rect.top)

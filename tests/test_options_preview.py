@@ -12,7 +12,7 @@ from ntc_trainer.options import (
     add_compress_arguments,
     compress_options_from_args,
 )
-from ntc_trainer.preview_host import PreviewHostError, build_preview_vk_command
+from ntc_trainer.preview_host import PreviewHostError, build_preview_vk_command, find_preview_vk
 from ntc_trainer.preview_ui import (
     compute_residual_rgb,
     mean_mse_loss,
@@ -56,7 +56,7 @@ class PreviewHostCommandTests(unittest.TestCase):
     def test_requires_vulkan(self) -> None:
         with self.assertRaises(PreviewHostError):
             build_preview_vk_command(
-                exe=Path("ntc-preview-vk.exe"),
+                exe=Path("ntc-trainer-preview-vk.exe"),
                 material_path=Path("Manifest.json"),
                 ntc_path=Path("a.ntc"),
                 graphics_api="dx12",
@@ -64,17 +64,25 @@ class PreviewHostCommandTests(unittest.TestCase):
 
     def test_builds_vk_command(self) -> None:
         cmd = build_preview_vk_command(
-            exe=Path("ntc-preview-vk.exe"),
+            exe=Path("ntc-trainer-preview-vk.exe"),
             material_path=Path("work") / "Manifest.json",
             ntc_path=Path("pkg") / "data" / "g.ntc",
             graphics_api="vulkan",
             adapter=0,
         )
-        self.assertEqual(cmd[0], str(Path("ntc-preview-vk.exe").resolve()))
+        self.assertEqual(cmd[0], str(Path("ntc-trainer-preview-vk.exe").resolve()))
         self.assertIn("--vk", cmd)
         self.assertIn("--ntc", cmd)
         self.assertIn("--adapter", cmd)
         self.assertIn("0", cmd)
+
+    def test_finds_in_repo_presenter(self) -> None:
+        found = find_preview_vk(None)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertTrue(found.is_file())
+        self.assertIn("ntc-trainer-preview-vk", found.name.lower())
+        self.assertNotEqual(found.name.lower(), "ntc-preview-vk.exe")
 
 
 class ProgressParseTests(unittest.TestCase):
