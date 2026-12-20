@@ -76,6 +76,11 @@ Textures are grouped by relative directory plus filename prefix. The suffix iden
 
 Single-letter Skyrim suffixes require a separator (`_` or `-`) before the letter so `bannerN` is not treated as Normal. Plain unsuffixed names such as `banner` or `1` default to BaseColor (classic Skyrim diffuse).
 
+Two extra joins are applied only when the pairing is supported:
+
+- A map such as `cuirass2_b_n` joins `cuirass2` when that diffuse is in the same directory and the image sizes match.
+- A directory that contains exactly two textures, one BaseColor and one Normal, joins them when the sizes match and the normal prefix is a leading part of the diffuse name followed by a digit or separator, for example `guar_n` with `guar4-bandedguarcharger`. Different sizes, such as `xelhood_n` and `xelhood_variant1`, stay separate. Textures are not merged merely because they share a folder.
+
 DDS (including common BC1/BC3/BC5/BC7) is decoded with Pillow and written as PNG under the package work directory before `ntc-cli` runs. Source hashes in the package still refer to the original files.
 
 An unrecognized suffix is recorded as `Unknown` and still enters the group.

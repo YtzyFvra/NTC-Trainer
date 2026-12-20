@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -175,7 +176,128 @@ def discover_groups(mod_dir: Path) -> list[TextureGroup]:
         if group_name not in buckets:
             buckets[group_name] = TextureGroup(name=group_name)
         buckets[group_name].textures.append(ref)
-    return [buckets[k] for k in sorted(buckets)]
+    groups = [buckets[k] for k in sorted(buckets)]
+    return _regroup_supported_pairs(groups)
+
+
+def _image_size(path: Path) -> tuple[int, int] | None:
+    """Return (width, height) from a DDS or PNG header, or None."""
+    try:
+        data = path.read_bytes()[:32]
+    except OSError:
+        return None
+    if len(data) >= 20 and data[:4] == b"DDS ":
+        height, width = struct.unpack_from("<II", data, 12)
+        if width > 0 and height > 0:
+            return int(width), int(height)
+        return None
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        width, height = struct.unpack_from(">II", data, 16)
+        if width > 0 and height > 0:
+            return int(width), int(height)
+    return None
+
+
+def _parent_of(rel: str) -> str:
+    parent = Path(rel).parent.as_posix()
+    return "" if parent == "." else parent
+
+
+def _strip_trailing_base_token(prefix: str) -> str | None:
+    """If prefix ends with a base-color token (_b/_d), return the shorter prefix."""
+    m = re.search(r"[_-](b|d)$", prefix, re.I)
+    if not m:
+        return None
+    shorter = prefix[: m.start()].rstrip("_- ")
+    return shorter or None
+
+
+def _regroup_supported_pairs(groups: list[TextureGroup]) -> list[TextureGroup]:
+    """Join maps that filename prefixes split, only when the pairing is supported.
+
+    1. A non-diffuse map whose prefix still ends in _b/_d (for example
+       cuirass2_b_n) joins the shorter prefix when that shorter prefix has a
+       BaseColor in the same directory and the longer prefix does not.
+    2. A directory that contains exactly two textures, one BaseColor and one
+       Normal, currently in different groups, joins them when the dimensions
+       match and the normal prefix is a leading part of the diffuse stem
+       followed by a digit or separator (guar_n with guar4-bandedguarcharger).
+       Different sizes stay separate.
+    """
+    refs = [t for g in groups for t in g.textures]
+
+    def basecolors_in(parent: str) -> list[TextureRef]:
+        return [t for t in refs if t.role == "BaseColor" and _parent_of(t.relative) == parent]
+
+    # Rule 1: redundant base-color token left in front of another role suffix.
+    for t in list(refs):
+        if t.role == "BaseColor":
+            continue
+        prefix = Path(t.group_key).name
+        shorter = _strip_trailing_base_token(prefix)
+        if not shorter:
+            continue
+        parent = _parent_of(t.relative)
+        longer_has_base = any(
+            role_and_prefix(Path(b.relative).stem)[1].lower() == prefix.lower()
+            for b in basecolors_in(parent)
+        )
+        if longer_has_base:
+            continue
+        matches = [
+            b
+            for b in basecolors_in(parent)
+            if role_and_prefix(Path(b.relative).stem)[1].lower() == shorter.lower()
+            or Path(b.relative).stem.lower() == shorter.lower()
+        ]
+        if not matches:
+            continue
+        target_keys = {b.group_key for b in matches}
+        if len(target_keys) != 1:
+            continue
+        size_t = _image_size(t.path)
+        if size_t is None:
+            continue
+        if any(_image_size(b.path) != size_t for b in matches):
+            continue
+        t.group_key = next(iter(target_keys))
+
+    # Rule 2: exactly two textures in one directory, diffuse + normal.
+    by_dir: dict[str, list[TextureRef]] = {}
+    for t in refs:
+        by_dir.setdefault(_parent_of(t.relative), []).append(t)
+    for _parent, items in by_dir.items():
+        if len(items) != 2:
+            continue
+        bases = [t for t in items if t.role == "BaseColor"]
+        normals = [t for t in items if t.role == "Normal"]
+        if len(bases) != 1 or len(normals) != 1:
+            continue
+        base, normal = bases[0], normals[0]
+        if base.group_key == normal.group_key:
+            continue
+        size_b = _image_size(base.path)
+        size_n = _image_size(normal.path)
+        if size_b is None or size_n is None or size_b != size_n:
+            continue
+        n_prefix = role_and_prefix(Path(normal.relative).stem)[1]
+        d_stem = Path(base.relative).stem
+        if len(n_prefix) < 3:
+            continue
+        if not d_stem.lower().startswith(n_prefix.lower()):
+            continue
+        rest = d_stem[len(n_prefix) :]
+        if not rest or not (rest[0].isdigit() or rest[0] in "_-"):
+            continue
+        normal.group_key = base.group_key
+
+    rebuilt: dict[str, TextureGroup] = {}
+    for t in refs:
+        name = t.group_key.replace("/", "_")
+        if name not in rebuilt:
+            rebuilt[name] = TextureGroup(name=name)
+        rebuilt[name].textures.append(t)
+    return [rebuilt[k] for k in sorted(rebuilt)]
 
 
 class TextureNameError(ValueError):

@@ -586,5 +586,135 @@ class SkyrimRoleAndDdsTests(unittest.TestCase):
 
 
 
+
+class SupportedRegroupTests(unittest.TestCase):
+    def _dds(self, path: Path, size: tuple[int, int], rgb: tuple[int, int, int]) -> None:
+        from PIL import Image
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", size, (*rgb, 255)).save(path, format="DDS")
+
+    def test_trailing_b_before_normal_joins_matching_diffuse(self) -> None:
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        root = Path(__file__).resolve().parent / "_out_cuirass_group"
+        _wipe_dir(root)
+        mount = root / "mount"
+        self._dds(mount / "cuirass2.dds", (16, 16), (23, 18, 16))
+        self._dds(mount / "cuirass2_b_n.dds", (16, 16), (130, 128, 252))
+        groups = {g.name: g for g in discover_groups(root)}
+        joined = [g for g in groups.values() if any(t.relative.endswith("cuirass2.dds") for t in g.textures)]
+        self.assertEqual(len(joined), 1)
+        names = sorted(Path(t.relative).name for t in joined[0].textures)
+        self.assertEqual(names, ["cuirass2.dds", "cuirass2_b_n.dds"])
+        roles = sorted(t.role for t in joined[0].textures)
+        self.assertEqual(roles, ["BaseColor", "Normal"])
+        self.assertFalse(any(g.name.endswith("cuirass2_b") for g in groups.values()))
+
+    def test_b_before_normal_stays_when_b_diffuse_exists(self) -> None:
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        root = Path(__file__).resolve().parent / "_out_cuirass_keep_b"
+        _wipe_dir(root)
+        mount = root / "mount"
+        self._dds(mount / "cuirass2.dds", (16, 16), (23, 18, 16))
+        self._dds(mount / "cuirass2_b.dds", (16, 16), (40, 40, 40))
+        self._dds(mount / "cuirass2_b_n.dds", (16, 16), (130, 128, 252))
+        groups = list(discover_groups(root))
+        by_file = {}
+        for g in groups:
+            for tex in g.textures:
+                by_file[Path(tex.relative).name] = g.name
+        # cuirass2_b.dds is a BaseColor of prefix cuirass2, so the normal joins that group.
+        self.assertEqual(by_file["cuirass2.dds"], by_file["cuirass2_b.dds"])
+        self.assertEqual(by_file["cuirass2.dds"], by_file["cuirass2_b_n.dds"])
+
+    def test_folder_pair_diffuse_and_normal_same_size(self) -> None:
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        root = Path(__file__).resolve().parent / "_out_guar_pair"
+        _wipe_dir(root)
+        guar = root / "Guar"
+        self._dds(guar / "guar4-bandedguarcharger.dds", (16, 16), (22, 17, 13))
+        self._dds(guar / "guar_n.dds", (16, 16), (128, 128, 254))
+        groups = discover_groups(root)
+        self.assertEqual(len(groups), 1)
+        names = sorted(Path(t.relative).name for t in groups[0].textures)
+        self.assertEqual(names, ["guar4-bandedguarcharger.dds", "guar_n.dds"])
+
+    def test_folder_pair_different_size_stays_split(self) -> None:
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        root = Path(__file__).resolve().parent / "_out_hood_split"
+        _wipe_dir(root)
+        hood = root / "hood"
+        self._dds(hood / "xelhood_variant1.dds", (32, 32), (39, 34, 29))
+        self._dds(hood / "xelhood_n.dds", (16, 16), (112, 122, 218))
+        groups = discover_groups(root)
+        self.assertEqual(len(groups), 2)
+
+    def test_shared_folder_does_not_merge_unrelated_maps(self) -> None:
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        root = Path(__file__).resolve().parent / "_out_shared_folder"
+        _wipe_dir(root)
+        folder = root / "mount"
+        self._dds(folder / "head.dds", (16, 16), (10, 10, 10))
+        self._dds(folder / "head_n.dds", (16, 16), (128, 128, 255))
+        self._dds(folder / "robe.dds", (16, 16), (20, 20, 20))
+        self._dds(folder / "robe_n.dds", (16, 16), (128, 128, 255))
+        groups = {g.name: sorted(Path(t.relative).name for t in g.textures) for g in discover_groups(root)}
+        self.assertEqual(len(groups), 2)
+        self.assertIn(["head.dds", "head_n.dds"], list(groups.values()))
+        self.assertIn(["robe.dds", "robe_n.dds"], list(groups.values()))
+
+
+class Bc5ConversionTests(unittest.TestCase):
+    def test_synthetic_bc5_dds_converts_to_png(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        from ntc_trainer.convert import ConversionError, convert_texture_to_png
+
+        root = Path(__file__).resolve().parent / "_out_bc5"
+        _wipe_dir(root)
+        src = root / "normal_bc5.dds"
+        # Minimal BC5 (ATI2) DDS: one 4x4 block, two BC4 channels.
+        # Each BC4 block: endpoint0, endpoint1, 16x3-bit indices.
+        block = bytes([200, 10]) + bytes([0x00] * 6) + bytes([40, 220]) + bytes([0x00] * 6)
+        header = bytearray(124)
+        struct.pack_into("<I", header, 0, 124)
+        struct.pack_into("<I", header, 4, 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000)
+        struct.pack_into("<I", header, 8, 4)
+        struct.pack_into("<I", header, 12, 4)
+        struct.pack_into("<I", header, 16, 16)
+        struct.pack_into("<I", header, 72, 32)
+        struct.pack_into("<I", header, 76, 0x4)  # DDPF_FOURCC
+        header[80:84] = b"ATI2"
+        struct.pack_into("<I", header, 104, 0x1000)
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(b"DDS " + bytes(header) + block)
+        dst = root / "normal_bc5.png"
+        try:
+            convert_texture_to_png(src, dst)
+        except ConversionError as e:
+            self.fail(f"BC5 conversion failed: {e}")
+        im = Image.open(dst)
+        im.load()
+        self.assertEqual(im.size, (4, 4))
+        self.assertTrue(dst.is_file() and dst.stat().st_size > 0)
+
+
 if __name__ == "__main__":
     unittest.main()
