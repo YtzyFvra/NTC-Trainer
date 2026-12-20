@@ -1,0 +1,3 @@
+Vulkan-Headers in third_party/vulkan-headers are from the Khronos Group
+(Apache License 2.0). stb_image.h is from nothings/stb (MIT / public domain).
+Neither is NVIDIA NTC SDK code.
