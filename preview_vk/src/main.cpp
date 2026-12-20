@@ -1278,7 +1278,13 @@ static Session load_session(const std::string& path) {
   s.settings_out = json_get_string(json, "settings_out");
   s.loss_note = json_get_string(json, "loss_note");
   s.status = json_get_string(json, "status");
-  s.language = json_get_string(json, "language");
+  {
+    const std::string lang = json_get_string(json, "language");
+    if (lang == "en" || lang == "zh") {
+      s.language = lang;
+    }
+    // else keep the Session default (en)
+  }
   s.current_loss = json_get_number(json, "current_loss", 0.0);
   s.min_loss = json_get_number(json, "min_loss", s.current_loss);
   s.min_loss_step = int(json_get_number(json, "min_loss_step", 0));

@@ -161,8 +161,7 @@ def _maybe_open_preview(args, *, package_dir: Path, mod_dir: Path) -> None:
         preview_argv.extend(["--network-learning-rate", str(args.network_learning_rate)])
     if getattr(args, "preview_vk", None):
         preview_argv.extend(["--preview-vk", str(args.preview_vk)])
-    if getattr(args, "language", "en") and args.language != "en":
-        preview_argv.extend(["--language", str(args.language)])
+    preview_argv.extend(["--language", str(getattr(args, "language", "en") or "en")])
     print("opening NTC-Trainer Vulkan material preview ...", file=sys.stderr)
     rc = run_preview(preview_argv)
     if rc != 0:
